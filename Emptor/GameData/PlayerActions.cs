@@ -22,6 +22,30 @@ public static unsafe class PlayerActions
             am->UseAction(ActionType.GeneralAction, 23);
     }
 
+    /// <summary>General action 2 = Jump. Used to hop over a lip or kerb the navmesh doesn't know about.</summary>
+    public static void Jump()
+    {
+        var am = ActionManager.Instance();
+        if (am != null)
+            am->UseAction(ActionType.GeneralAction, 2);
+    }
+
+    /// <summary>General action 8 = Return (to the home point). Free, but has a long recast.</summary>
+    public static bool CanReturn()
+    {
+        var am = ActionManager.Instance();
+        return am != null && am->GetActionStatus(ActionType.GeneralAction, 8) == 0;
+    }
+
+    public static bool Return()
+    {
+        var am = ActionManager.Instance();
+        return am != null && am->UseAction(ActionType.GeneralAction, 8);
+    }
+
+    /// <summary>Flying or swimming: the start spot may be in mid-air.</summary>
+    public static bool IsAirborne => Plugin.Condition[ConditionFlag.InFlight] || Plugin.Condition[ConditionFlag.Diving];
+
     /// <summary>True while the character position is still changing (sampled between calls).</summary>
     public static bool IsMoving()
     {

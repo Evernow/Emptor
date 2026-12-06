@@ -106,6 +106,13 @@ public sealed class PurchaseConfirmationWatcher
         }
     }
 
+    /// <summary>Restarts the deadline: a second confirm dialog (the equip prompt) was just answered.</summary>
+    public void RestartDeadline()
+    {
+        if (IsArmed)
+            armedUtc = DateTime.UtcNow;
+    }
+
     /// <summary>Called each tick by the runner. Resolves the deadline.</summary>
     public void Tick()
     {

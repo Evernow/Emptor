@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Game.ClientState.Objects.SubKinds;
+using System.Globalization;
+using Emptor.Planning;
+using Lumina.Excel;
 using Lumina.Excel.Sheets;
 
 namespace Emptor.GameData;
@@ -19,8 +22,8 @@ public enum PriceScope
     Region,
 
     /// <summary>
-    /// Everywhere the player could actually travel to buy: their region's data
-    /// centres plus Materia (Oceania). Materia residents get Materia only.
+    /// Everywhere Emptor is set to travel to buy: the home region plus any extra
+    /// regions ticked in Settings (default: the home region only).
     /// </summary>
     Reachable,
 }
@@ -30,7 +33,7 @@ public sealed record WorldInfo(
 
 /// <summary>
 /// World / data centre / region lookup, plus the data-centre-travel reachability
-/// rule (own region + Materia). Built once from the <see cref="World"/> sheet.
+/// rules (see <see cref="RegionRules"/>). Built once from the <see cref="World"/> sheet.
 /// </summary>
 public static class Worlds
 {
@@ -63,7 +66,13 @@ public static class Worlds
 
     private static void Load(Dictionary<uint, WorldInfo> byId, Dictionary<string, WorldInfo> byName)
     {
-        foreach (var w in Plugin.DataManager.GetExcelSheet<World>())
+        var dcSheet = Plugin.DataManager.GetExcelSheet<WorldDCGroupType>();
+        var sheet = Plugin.DataManager.GetExcelSheet<World>();
+        var logical = LogicalDatacenters(sheet
+            .Where(w => w.IsPublic && w.DataCenter.ValueNullable is { } d && d.Region.RowId != 0)
+            .Select(w => (w.RowId, w.DataCenter.Value.Region.RowId)).ToList(), dcSheet);
+
+        foreach (var w in sheet)
         {
             var name = w.Name.ExtractText();
             if (string.IsNullOrEmpty(name))
@@ -74,14 +83,68 @@ public static class Worlds
                 continue; // internal / test worlds
 
             var regionId = dc.Value.Region.RowId;
+            var dcName = logical.TryGetValue(w.RowId, out var real) && dcSheet.GetRowOrDefault(real) is { } r
+                ? r.Name.ExtractText()
+                : dc.Value.Name.ExtractText();
             var info = new WorldInfo(
-                w.RowId, name, dc.Value.Name.ExtractText(),
+                w.RowId, name, dcName,
                 regionId, RegionNames.GetValueOrDefault(regionId, "unknown"), w.IsPublic);
 
             byId[w.RowId] = info;
             if (w.IsPublic && !byName.ContainsKey(name))
                 byName[name] = info;
         }
+    }
+
+    /// <summary>
+    /// World.DataCenter holds each region's first data centre (every NA world reads
+    /// Aether); the real one sits in another byte column. Found by behaviour, not by
+    /// name or offset: the byte column whose values are data centres of each world's
+    /// own region, with the most distinct values. Empty when none fits.
+    /// </summary>
+    private static Dictionary<uint, uint> LogicalDatacenters(List<(uint Id, uint Region)> worlds, ExcelSheet<WorldDCGroupType> dcs)
+    {
+        var result = new Dictionary<uint, uint>();
+        try
+        {
+            var raw = Plugin.DataManager.Excel.GetSheet<RawRow>(null, "World");
+            uint Read(uint id, int col) => Convert.ToUInt32(raw.GetRow(id).ReadColumn(col), CultureInfo.InvariantCulture);
+            int best = -1, bestDistinct = 0;
+            for (var i = 0; i < raw.Columns.Count; i++)
+            {
+                if (raw.Columns[i].Type.ToString() != "UInt8")
+                    continue;
+                var values = new HashSet<uint>();
+                var misses = 0;
+                foreach (var (id, region) in worlds)
+                {
+                    var v = Read(id, i);
+                    if (dcs.GetRowOrDefault(v) is { } dc && dc.Region.RowId == region)
+                        values.Add(v);
+                    else
+                        misses++;
+                }
+                // A few odd rows (test DCs) may not fit; the column must fit 95%.
+                if (misses * 20 <= worlds.Count && values.Count > bestDistinct)
+                {
+                    best = i;
+                    bestDistinct = values.Count;
+                }
+            }
+            if (best < 0)
+                return result;
+            foreach (var (id, region) in worlds)
+            {
+                var v = Read(id, best);
+                if (dcs.GetRowOrDefault(v) is { } dc && dc.Region.RowId == region)
+                    result[id] = v;
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[Emptor] Couldn't read the logical data centres; using World.DataCenter.");
+        }
+        return result;
     }
 
     public static WorldInfo? ById(uint id)
@@ -138,41 +201,76 @@ public static class Worlds
             .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n).ToList();
 
     /// <summary>
-    /// Data-centre-travel rule, keyed on the <b>home</b> world's region (where
-    /// the character is *from*), never the current location: a non-Materia
-    /// character can always reach every DC in their home region plus Materia,
-    /// from anywhere. A Materia character can only ever reach Materia.
+    /// Every data centre the game lets this character travel to, keyed on the
+    /// <b>home</b> world's region (never the current location). See
+    /// <see cref="RegionRules.GameAllowed"/>: since 1 December 2026 NA and EU can
+    /// visit each other, every region can visit Materia, Materia stays home.
     /// </summary>
     public static IReadOnlyList<string> ReachableDatacenters(WorldInfo home)
-    {
-        if (home.RegionId == OceaniaRegionId)
-            return DatacentersInRegion(OceaniaRegionId);
-        return DatacentersInRegion(home.RegionId)
-            .Concat(DatacentersInRegion(OceaniaRegionId))
+        => RegionRules.GameAllowed(home.RegionId)
+            .SelectMany(DatacentersInRegion)
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+    // ---- v5 rules: Emptor.SubmitOrder, GetReachableWorlds, LookupPrices "reachable" ----
+
+    /// <summary>v5: the home region's data centres plus Materia; Materia characters get Materia only.</summary>
+    public static IReadOnlyList<string> ReachableDatacentersV5(WorldInfo home)
+        => RegionRules.V5Allowed(home.RegionId)
+            .SelectMany(DatacentersInRegion)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>v5: <paramref name="target"/> is in <see cref="ReachableDatacentersV5"/>.</summary>
+    public static bool IsReachableV5(WorldInfo target)
+    {
+        var home = HomeWorld();
+        return home is not null
+            && ReachableDatacentersV5(home).Contains(target.DcName, StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary>Every public world the character may travel to right now (see <see cref="ReachableDatacenters"/>).</summary>
+    /// <summary>v5: Universalis regions for the "reachable" price scope.</summary>
+    public static IReadOnlyList<string> ReachableRegionsV5(WorldInfo home)
+        => home.RegionId == OceaniaRegionId
+            ? new[] { "Oceania" }
+            : new[] { home.RegionName, "Oceania" };
+
+    /// <summary>Can the game take the character to <paramref name="target"/> at all?</summary>
+    public static bool IsReachable(WorldInfo target)
+    {
+        var home = HomeWorld();
+        return home is not null && RegionRules.GameAllowed(home.RegionId).Contains(target.RegionId);
+    }
+
+    /// <summary>
+    /// Regions Emptor uses for planning, price lookups and the world picker: the
+    /// home region, plus the extra regions ticked in Settings that the game allows.
+    /// </summary>
+    public static IReadOnlyList<uint> TravelRegionIds(WorldInfo home)
+        => RegionRules.TravelRegions(home.RegionId, Plugin.Instance.Configuration.TravelRegions);
+
+    /// <summary>Is <paramref name="target"/> in one of the regions Emptor is set to use?</summary>
+    public static bool IsInTravelRegions(WorldInfo target)
+    {
+        var home = HomeWorld();
+        return home is not null && TravelRegionIds(home).Contains(target.RegionId);
+    }
+
+    /// <summary>Every public world in the configured travel regions.</summary>
     public static IReadOnlyList<WorldInfo> ReachableWorlds()
     {
         var home = HomeWorld();
         if (home is null)
             return Array.Empty<WorldInfo>();
-        var dcs = ReachableDatacenters(home).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return AllPublic().Where(w => dcs.Contains(w.DcName)).ToList();
+        var regions = TravelRegionIds(home).ToHashSet();
+        return AllPublic().Where(w => regions.Contains(w.RegionId)).ToList();
     }
 
-    /// <summary>Can the character travel to <paramref name="target"/>? (home region's DCs + Materia)</summary>
-    public static bool IsReachable(WorldInfo target)
-    {
-        var home = HomeWorld();
-        return home is not null
-            && ReachableDatacenters(home).Contains(target.DcName, StringComparer.OrdinalIgnoreCase);
-    }
-
-    /// <summary>Universalis region location strings covering the Reachable scope.</summary>
+    /// <summary>Universalis region location strings covering the configured travel regions.</summary>
     public static IReadOnlyList<string> ReachableRegions(WorldInfo home)
-        => home.RegionId == OceaniaRegionId
-            ? new[] { "Oceania" }
-            : new[] { home.RegionName, "Oceania" };
+        => TravelRegionIds(home).Select(RegionRules.NameOf).ToList();
+
+    public static PlanWorld ToPlanWorld(WorldInfo w) => new(w.Id, w.Name, w.DcName, w.RegionName);
+
+    /// <summary>The planner's view of every world in the configured travel regions, by id.</summary>
+    public static Dictionary<uint, PlanWorld> PlanWorlds()
+        => ReachableWorlds().ToDictionary(w => w.Id, ToPlanWorld);
 }

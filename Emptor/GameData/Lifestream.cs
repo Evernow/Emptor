@@ -53,6 +53,71 @@ public static class Lifestream
         catch { /* ignore */ }
     }
 
+    // ---- aetherytes, aethernet and instances ----------------------------
+
+    /// <summary>Teleport to this aetheryte (Aetheryte row id). False if Lifestream refused.</summary>
+    public static bool Teleport(uint aetheryteId, byte subIndex = 0)
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<uint, byte, bool>("Lifestream.Teleport").InvokeFunc(aetheryteId, subIndex); }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, $"[Emptor] Lifestream.Teleport({aetheryteId}) failed.");
+            return false;
+        }
+    }
+
+    /// <summary>Take the aethernet to this shard (Aetheryte row id). Must be standing at an aetheryte of that city.</summary>
+    public static bool AethernetTo(uint shardId)
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<uint, bool>("Lifestream.AethernetTeleportById").InvokeFunc(shardId); }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, $"[Emptor] Lifestream.AethernetTeleportById({shardId}) failed.");
+            return false;
+        }
+    }
+
+    /// <summary>Entrance of a plot (0-based, 30-59 = subdivision) in a housing district, from Lifestream's data.</summary>
+    public static System.Numerics.Vector3? PlotEntrance(uint territory, int plotIndex)
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<uint, int, System.Numerics.Vector3?>("Lifestream.GetPlotEntrance").InvokeFunc(territory, plotIndex); }
+        catch { return null; }
+    }
+
+    /// <summary>Current zone instance (1-3), 0 when the zone has none or Lifestream can't tell.</summary>
+    public static int CurrentInstance()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<int>("Lifestream.GetCurrentInstance").InvokeFunc(); }
+        catch { return 0; }
+    }
+
+    public static int InstanceCount()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<int>("Lifestream.GetNumberOfInstances").InvokeFunc(); }
+        catch { return 0; }
+    }
+
+    /// <summary>True when standing at an aetheryte in a zone with instances.</summary>
+    public static bool CanChangeInstance()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<bool>("Lifestream.CanChangeInstance").InvokeFunc(); }
+        catch { return false; }
+    }
+
+    public static bool ChangeInstance(int number)
+    {
+        try
+        {
+            Plugin.PluginInterface.GetIpcSubscriber<int, object>("Lifestream.ChangeInstance").InvokeAction(number);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, $"[Emptor] Lifestream.ChangeInstance({number}) failed.");
+            return false;
+        }
+    }
+
     // ---- world / data-centre travel ------------------------------------
 
     /// <summary>Can the character world-visit this world (same data centre)?</summary>

@@ -15,7 +15,7 @@ namespace Emptor.Ipc;
 /// Dalamud IPC surface. All payloads are JSON strings so callers never need a
 /// shared contract assembly. Prefix: <c>Emptor.</c>
 /// </summary>
-public sealed class EmptorIpc : IDisposable
+public sealed partial class EmptorIpc : IDisposable
 {
     // v2: request accepts "skipTravel".
     // v3: with skipTravel omitted/false Emptor now travels to a board itself
@@ -23,7 +23,16 @@ public sealed class EmptorIpc : IDisposable
     // v4: request accepts "city" (pin travel to one city's board); Emptor.GetCities.
     // v5: request accepts "world" + "returnToHomeWorld"; Emptor.GetReachableWorlds
     //     and Emptor.LookupPrices (Universalis, no board needed).
-    public const int Version = 5;
+    // v6: shopping trips — Emptor.ParseList, PlanTrip, EstimateTrip, SubmitTrip, GetTrip,
+    //     PauseTrip, ResumeTrip, CancelTrip, TripCompleted. Trips use the game's
+    //     travel regions (NA <-> EU since Dec 2026), the board walker, unique-item
+    //     handling and the corrected overshoot limit. Trip requests accept
+    //     "ifCantReturn" (stay | homePoint); GetTrip adds "startedAt" and
+    //     "returnNote"; estimates add "returnRoute" and "returnGil".
+    //     The v5 calls keep their v5 reply shapes and texts; IsBusy also covers trips, and outcomes
+    //     include the buying fixes: board walker, Limit overshoot, unique items, the "can't equip"
+    //     tick, and closing a purchase dialog Emptor can't answer.
+    public const int Version = EmptorApi.Current;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -45,10 +54,13 @@ public sealed class EmptorIpc : IDisposable
     private readonly ICallGateProvider<string, bool> cancelOrder;
     private readonly ICallGateProvider<string, object?> orderCompleted;
 
-    public EmptorIpc(OrderQueue queue, MarketBuyRunner runner, PriceService prices)
+    public EmptorIpc(OrderQueue queue, MarketBuyRunner runner, PriceService prices,
+        TripPlanningService tripPlanner, TripRunner trips)
     {
         this.queue = queue;
         this.prices = prices;
+        this.tripPlanner = tripPlanner;
+        this.trips = trips;
 
         var pi = Plugin.PluginInterface;
         apiVersion = pi.GetIpcProvider<int>("Emptor.ApiVersion");
@@ -62,7 +74,7 @@ public sealed class EmptorIpc : IDisposable
         orderCompleted = pi.GetIpcProvider<string, object?>("Emptor.OrderCompleted");
 
         apiVersion.RegisterFunc(() => Version);
-        isBusy.RegisterFunc(() => queue.IsBusy);
+        isBusy.RegisterFunc(() => queue.IsBusy || trips.IsBusy);
         getCities.RegisterFunc(GetCities);
         getReachableWorlds.RegisterFunc(GetReachableWorlds);
         lookupPrices.RegisterFunc(LookupPrices);
@@ -71,6 +83,7 @@ public sealed class EmptorIpc : IDisposable
         cancelOrder.RegisterFunc(queue.Cancel);
 
         runner.OrderFinished += OnOrderFinished;
+        RegisterTrips();
     }
 
     public void Dispose()
@@ -83,6 +96,7 @@ public sealed class EmptorIpc : IDisposable
         submitOrder.UnregisterFunc();
         getOrder.UnregisterFunc();
         cancelOrder.UnregisterFunc();
+        UnregisterTrips();
     }
 
     private void OnOrderFinished(BuyOrder order)
@@ -101,6 +115,16 @@ public sealed class EmptorIpc : IDisposable
 
     private string SubmitOrder(string requestJson)
     {
+        var (request, rejection) = ReadOrder(requestJson);
+        if (request is null)
+            return rejection!;
+        var order = queue.Submit(request, fromUi: false);
+        return JsonSerializer.Serialize(ToDto(order), JsonOpts);
+    }
+
+    /// <summary>A SubmitOrder body as a request, or the rejection reply. Game thread.</summary>
+    internal static (BuyRequest? Request, string? Rejection) ReadOrder(string requestJson)
+    {
         RequestDto? dto;
         try
         {
@@ -108,26 +132,26 @@ public sealed class EmptorIpc : IDisposable
         }
         catch (Exception ex)
         {
-            return Rejected($"Invalid request JSON: {ex.Message}");
+            return (null, Rejected($"Invalid request JSON: {ex.Message}"));
         }
 
         if (dto?.Items is not { Count: > 0 })
-            return Rejected("Request had no items.");
+            return (null, Rejected("Request had no items."));
 
         var city = GameData.MarketCities.Resolve(dto.City);
         if (!string.IsNullOrWhiteSpace(dto.City) && city is null)
-            return Rejected($"Unknown city '{dto.City}'. Known: {GameData.MarketCities.KnownKeys()}.");
+            return (null, Rejected($"Unknown city '{dto.City}'. Known: {GameData.MarketCities.KnownKeys()}."));
 
         string? worldName = null;
         if (!string.IsNullOrWhiteSpace(dto.World))
         {
             var w = Worlds.Resolve(dto.World);
             if (w is null)
-                return Rejected($"Unknown world '{dto.World}'.");
-            if (!Worlds.IsReachable(w))
-                return Rejected(
+                return (null, Rejected($"Unknown world '{dto.World}'."));
+            if (!Worlds.IsReachableV5(w))
+                return (null, Rejected(
                     $"World '{w.Name}' ({w.DcName}) is not reachable — data-centre travel only reaches your "
-                    + "home region's data centres and Materia. See Emptor.GetReachableWorlds.");
+                    + "home region's data centres and Materia. See Emptor.GetReachableWorlds."));
             worldName = w.Name;
         }
 
@@ -139,6 +163,7 @@ public sealed class EmptorIpc : IDisposable
             City = city?.Key,
             World = worldName,
             ReturnToHomeWorld = dto.ReturnToHomeWorld ?? false,
+            V5WorldRule = true,
         };
 
         foreach (var i in dto.Items)
@@ -147,11 +172,11 @@ public sealed class EmptorIpc : IDisposable
             if (resolvedId == 0 && !string.IsNullOrWhiteSpace(i.ItemName))
                 resolvedId = ItemResolver.ResolveExact(i.ItemName!);
             if (resolvedId == 0)
-                return Rejected($"Could not resolve item '{i.ItemName ?? i.ItemId?.ToString(CultureInfo.InvariantCulture) ?? "?"}'.");
+                return (null, Rejected($"Could not resolve item '{i.ItemName ?? i.ItemId?.ToString(CultureInfo.InvariantCulture) ?? "?"}'."));
             if (!ItemResolver.IsMarketable(resolvedId))
-                return Rejected($"Item {resolvedId} is not marketable.");
+                return (null, Rejected($"Item {resolvedId} is not marketable."));
             if (i.MaxUnitPrice < 0 || i.Quantity < 0)
-                return Rejected("maxUnitPrice and quantity must be >= 0.");
+                return (null, Rejected("maxUnitPrice and quantity must be >= 0."));
 
             request.Items.Add(new BuyRequestItem
             {
@@ -165,8 +190,7 @@ public sealed class EmptorIpc : IDisposable
             });
         }
 
-        var order = queue.Submit(request, fromUi: false);
-        return JsonSerializer.Serialize(ToDto(order), JsonOpts);
+        return (request, null);
     }
 
     private static string GetCities()
@@ -186,7 +210,7 @@ public sealed class EmptorIpc : IDisposable
         if (home is null)
             return JsonSerializer.Serialize(new ReachableWorldsDto { Error = "Not logged in." }, JsonOpts);
 
-        var reachableDcs = Worlds.ReachableDatacenters(home)
+        var reachableDcs = Worlds.ReachableDatacentersV5(home)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var dto = new ReachableWorldsDto
@@ -232,7 +256,7 @@ public sealed class EmptorIpc : IDisposable
         }
 
         var scope = ParseScope(dto.Scope);
-        var result = prices.Lookup(new PriceRequest(ids, scope, dto.Target), dto.Refresh ?? false);
+        var result = prices.Lookup(new PriceRequest(ids, scope, dto.Target, Legacy: true), dto.Refresh ?? false);
 
         return JsonSerializer.Serialize(new PriceReplyDto
         {

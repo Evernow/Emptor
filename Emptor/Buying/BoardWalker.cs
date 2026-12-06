@@ -1,0 +1,330 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using System.Threading.Tasks;
+using Emptor.GameData;
+
+namespace Emptor.Buying;
+
+/// <summary>
+/// Walks to a Market Board (or any spot) with vnavmesh, checking the route first and
+/// recovering when the walk stalls. Zone-agnostic: it doesn't know or care why
+/// a route fails (a stale map, a fence the map doesn't have, a kerb), only
+/// whether it's getting closer along the path.
+///
+/// 1. Find a standing spot on the map within reach of the board.
+/// 2. Ask for a path and check it really gets there. vnavmesh returns a
+///    partial path plus a straight line to the target when the target can't be
+///    reached; that last line leaves the map, which we detect.
+/// 3. Walk it, measuring progress as distance left along the path (winding
+///    routes are fine).
+/// 4. When the route is missing or progress stalls: rebuild vnavmesh's map
+///    from what's loaded now (its saved copy can be from another housing ward or
+///    out of date) and re-plan; then jump and re-plan; then give up.
+/// </summary>
+public sealed class BoardWalker
+{
+    public enum Status { Working, Arrived, Failed }
+
+    private enum Step { FindSpot, Pathfind, Walk, RebuildStart, RebuildWait, JumpSettle, Done }
+
+    private static readonly TimeSpan PathfindTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RebuildStartTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RebuildTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan JumpSettleTime = TimeSpan.FromMilliseconds(900);
+    private static readonly TimeSpan TotalTimeout = TimeSpan.FromMinutes(5);
+    private const float SpotSearchXZ = 5f;
+    private const float SpotSearchY = 5f;
+    private const float SampleStep = 0.5f;
+    private const float OnMeshHalfY = 3f;
+
+    public Action<string>? Diag;
+    public Action<string>? Log;
+
+    public string? FailReason { get; private set; }
+    public float? PathLength { get; private set; }
+
+    private Vector3 board;
+    private float reach;
+    private string what = "the board";
+    private float spotSearchY = SpotSearchY;
+    private Vector3 spot;
+    private Step step;
+    private DateTime stepStartedUtc;
+    private DateTime startedUtc;
+    private Task<List<Vector3>>? pathTask;
+    private List<Vector3>? path;
+    private readonly WalkProgress progress = new();
+    private bool rebuilt;
+    private bool jumped;
+
+    /// <summary>
+    /// Walk to within <paramref name="reachDistance"/> of <paramref name="boardPos"/>.
+    /// <paramref name="label"/> names the target in messages ("the board", "your start spot").
+    /// </summary>
+    public void Start(Vector3 boardPos, float reachDistance, string label = "the board", float searchHeight = SpotSearchY)
+    {
+        board = boardPos;
+        reach = reachDistance;
+        what = label;
+        spotSearchY = searchHeight;
+        rebuilt = false;
+        jumped = false;
+        FailReason = null;
+        PathLength = null;
+        path = null;
+        pathTask = null;
+        startedUtc = DateTime.UtcNow;
+        Go(Step.FindSpot);
+    }
+
+    public void Stop()
+    {
+        Navigation.Stop();
+        pathTask = null;
+        step = Step.Done;
+    }
+
+    /// <summary>Drive one frame. <paramref name="distToBoard"/> is the live distance to the target.</summary>
+    public Status Update(float distToBoard)
+    {
+        if (step == Step.Done)
+            return FailReason is null ? Status.Arrived : Status.Failed;
+
+        if (distToBoard <= reach && step is Step.Walk or Step.Pathfind or Step.JumpSettle)
+        {
+            Navigation.Stop();
+            step = Step.Done;
+            return Status.Arrived;
+        }
+
+        if (DateTime.UtcNow - startedUtc > TotalTimeout)
+            return Fail($"Still not at {what} after {TotalTimeout.TotalMinutes:0} minutes.");
+
+        var since = DateTime.UtcNow - stepStartedUtc;
+        switch (step)
+        {
+            case Step.FindSpot:
+            {
+                if (Navigation.NearestPoint(board, SpotSearchXZ, spotSearchY) is not { } p
+                    || Horizontal(p, board) > reach - 0.3f)
+                    return Unreachable($"vnavmesh's map has no standing spot within reach of {what}");
+                spot = p;
+                Go(Step.Pathfind);
+                return Status.Working;
+            }
+
+            case Step.Pathfind:
+            {
+                if (pathTask is null)
+                {
+                    pathTask = Navigation.Pathfind(GameState.PlayerPosition(), spot);
+                    if (pathTask is null)
+                        return Fail("vnavmesh's path query isn't available.");
+                    return Status.Working;
+                }
+                if (!pathTask.IsCompleted)
+                {
+                    if (since > PathfindTimeout)
+                        return Unreachable($"vnavmesh didn't find a path within {PathfindTimeout.TotalSeconds:0}s");
+                    return Status.Working;
+                }
+
+                List<Vector3>? result = null;
+                try { if (pathTask.IsCompletedSuccessfully) result = pathTask.Result; }
+                catch { /* faulted */ }
+                pathTask = null;
+
+                if (result is not { Count: > 0 })
+                    return Unreachable($"vnavmesh found no path to {what}");
+                if (!ReachesSpot(result, out var why))
+                    return Unreachable(why);
+
+                path = result;
+                PathLength = WalkMath.Length(Prepend(GameState.PlayerPosition(), path));
+                Diag?.Invoke($"Walker: path ok, {path.Count} waypoints, {PathLength:0}y");
+                if (!Navigation.MoveAlong(path))
+                    return Fail("vnavmesh wouldn't start walking.");
+                progress.Reset(WalkMath.Remaining(GameState.PlayerPosition(), path, path.Count), DateTime.UtcNow);
+                Go(Step.Walk);
+                return Status.Working;
+            }
+
+            case Step.Walk:
+            {
+                var left = Navigation.NumWaypoints();
+                var pos = GameState.PlayerPosition();
+                var remaining = left >= 0 && path is not null ? WalkMath.Remaining(pos, path, left) : distToBoard;
+                var stalled = progress.Update(remaining, DateTime.UtcNow);
+                var ended = since > TimeSpan.FromSeconds(1) && left == 0;
+                var flat = Horizontal(pos, board);
+                var end = EndOfWalk(ended, stalled, remaining, flat, reach);
+                if (end == WalkEnd.Walking)
+                    return Status.Working;
+                Navigation.Stop();
+                Diag?.Invoke($"Walker: {(ended ? "path ended" : $"no progress for {progress.Window.TotalSeconds:0}s")} "
+                             + $"with {remaining:0.0}y left along the path, {distToBoard:0.0}y from {what} ({flat:0.0}y flat, reach {reach:0.0}y), at ({pos.X:0.0},{pos.Y:0.0},{pos.Z:0.0})");
+                switch (end)
+                {
+                    case WalkEnd.Arrived:
+                        step = Step.Done;
+                        return Status.Arrived;
+                    case WalkEnd.SpotOutOfReach:
+                        // The map's closest standing spot: rebuilding or jumping changes nothing.
+                        return Fail($"The closest standing spot vnavmesh's map has is {flat:0.0}y from {what}, outside the {reach:0.0}y reach.");
+                    default:
+                        return Stuck(distToBoard);
+                }
+            }
+
+            case Step.RebuildStart:
+            {
+                // Rebuild is async: wait for it to visibly start (progress >= 0 or
+                // the mesh dropped), then for it to finish.
+                if (Navigation.BuildProgress() >= 0 || !Navigation.IsReady())
+                {
+                    Go(Step.RebuildWait);
+                }
+                else if (since > RebuildStartTimeout)
+                {
+                    // Too quick to catch, or it didn't start; either way the mesh is usable.
+                    Go(Step.Pathfind);
+                }
+                return Status.Working;
+            }
+
+            case Step.RebuildWait:
+            {
+                if (Navigation.BuildProgress() < 0 && Navigation.IsReady())
+                {
+                    Diag?.Invoke($"Walker: map rebuilt in {since.TotalSeconds:0}s");
+                    Go(Step.Pathfind);
+                    return Status.Working;
+                }
+                if (since > RebuildTimeout)
+                    return Fail($"vnavmesh's map rebuild didn't finish within {RebuildTimeout.TotalSeconds:0}s.");
+                return Status.Working;
+            }
+
+            case Step.JumpSettle:
+            {
+                if (since > JumpSettleTime)
+                    Go(Step.Pathfind);
+                return Status.Working;
+            }
+        }
+        return Status.Working;
+    }
+
+    /// <summary>The route doesn't get there on the current map.</summary>
+    private Status Unreachable(string why)
+    {
+        Diag?.Invoke($"Walker: {why}");
+        if (TryRebuild(why))
+            return Status.Working;
+        return Fail(Sentence(why) + (rebuilt ? ", even after rebuilding vnavmesh's map." : "."));
+    }
+
+    /// <summary>The route exists but the walk stalled <paramref name="distance"/> from the target.</summary>
+    private Status Stuck(float distance)
+    {
+        if (TryRebuild(StuckText(distance, what)))
+            return Status.Working;
+        if (!jumped)
+        {
+            jumped = true;
+            Log?.Invoke($"Stuck on the way to {what}. Jumping and trying again.");
+            PlayerActions.Jump();
+            Go(Step.JumpSettle);
+            return Status.Working;
+        }
+        return Fail(Sentence(StuckText(distance, what)) + " (rebuilt vnavmesh's map and jumped; still blocked).");
+    }
+
+    public enum WalkEnd { Walking, Arrived, SpotOutOfReach, Stuck }
+
+    /// <summary>Path left within this of its end counts as at the standing spot.</summary>
+    public const float AtSpotSlack = 1.5f;
+
+    /// <summary>
+    /// How a walk ends. The standing spot is chosen by flat distance, so at the path's end the flat
+    /// distance decides; a raised target (an aethernet shard on its plinth) is further away in 3D.
+    /// Only a walk that stops short of its spot can be the map's fault.
+    /// </summary>
+    public static WalkEnd EndOfWalk(bool pathEnded, bool stalled, float leftAlongPath, float flatToTarget, float reach)
+    {
+        if (!pathEnded && !stalled)
+            return WalkEnd.Walking;
+        if (leftAlongPath <= AtSpotSlack)
+            return flatToTarget <= reach ? WalkEnd.Arrived : WalkEnd.SpotOutOfReach;
+        return WalkEnd.Stuck;
+    }
+
+    /// <summary>Straight-line distance to the target, not what was left of the path.</summary>
+    public static string StuckText(float distance, string what) => $"got stuck {distance:0}y from {what}";
+
+    private bool TryRebuild(string why)
+    {
+        if (rebuilt)
+            return false;
+        rebuilt = true;
+        Log?.Invoke($"vnavmesh's map may be out of date here ({why}). Rebuilding it and trying again.");
+        Navigation.Stop();
+        if (!Navigation.Rebuild())
+            return false;
+        Go(Step.RebuildStart);
+        return true;
+    }
+
+    private Status Fail(string reason)
+    {
+        Navigation.Stop();
+        FailReason = reason;
+        step = Step.Done;
+        Diag?.Invoke($"Walker failed: {reason}");
+        return Status.Failed;
+    }
+
+    private void Go(Step s)
+    {
+        step = s;
+        stepStartedUtc = DateTime.UtcNow;
+        if (s == Step.Pathfind)
+            pathTask = null;
+    }
+
+    /// <summary>
+    /// A complete path ends at our spot with its last leg on the map. A partial
+    /// one stops at the nearest reachable polygon and vnavmesh tacks a straight
+    /// line to the target on, which crosses ground that isn't on the map.
+    /// </summary>
+    private bool ReachesSpot(List<Vector3> waypoints, out string why)
+    {
+        var last = waypoints[^1];
+        if (Vector3.Distance(last, spot) > 1f)
+        {
+            why = $"vnavmesh's path ends {Vector3.Distance(last, spot):0}y short of {what}";
+            return false;
+        }
+        var prev = waypoints.Count >= 2 ? waypoints[^2] : GameState.PlayerPosition();
+        foreach (var p in WalkMath.Samples(prev, last, SampleStep))
+        {
+            if (Navigation.IsPointOnMesh(p, OnMeshHalfY) == false)
+            {
+                why = $"vnavmesh has no walkable way to {what} (its route cuts off the map {Vector3.Distance(p, last):0}y before {what})";
+                return false;
+            }
+        }
+        why = string.Empty;
+        return true;
+    }
+
+    private static float Horizontal(Vector3 a, Vector3 b) => Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));
+
+    private static List<Vector3> Prepend(Vector3 p, List<Vector3> rest) => new[] { p }.Concat(rest).ToList();
+
+    /// <summary>Capitalised, except vnavmesh, which is always written lower-case.</summary>
+    public static string Sentence(string s)
+        => s.Length == 0 || s.StartsWith("vnavmesh", StringComparison.Ordinal) ? s : char.ToUpperInvariant(s[0]) + s[1..];
+}

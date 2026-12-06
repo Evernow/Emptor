@@ -43,7 +43,8 @@ public sealed class ItemPrices
     public string? Error { get; set; }
 }
 
-public sealed record PriceRequest(IReadOnlyList<uint> ItemIds, PriceScope Scope, string? Target);
+/// <summary><paramref name="Legacy"/>: the v5 "reachable" scope (home region + Materia), as Emptor.LookupPrices answers.</summary>
+public sealed record PriceRequest(IReadOnlyList<uint> ItemIds, PriceScope Scope, string? Target, bool Legacy = false);
 
 public sealed record PriceLookup(Dictionary<uint, ItemPrices> Ready, List<uint> Pending, string? Error);
 
@@ -73,7 +74,7 @@ public sealed class PriceService : IDisposable
     /// string(s) to query. Null <paramref name="error"/> on success.
     /// </summary>
     public bool ResolveScope(PriceScope scope, string? target, out string display, out string key,
-        out IReadOnlyList<string> locations, out string? error)
+        out IReadOnlyList<string> locations, out string? error, bool legacy = false)
     {
         display = string.Empty;
         key = string.Empty;
@@ -111,9 +112,9 @@ public sealed class PriceService : IDisposable
             case PriceScope.Reachable:
             {
                 if (home is null) { error = "Not logged in."; return false; }
-                var regions = Worlds.ReachableRegions(home);
+                var regions = legacy ? Worlds.ReachableRegionsV5(home) : Worlds.ReachableRegions(home);
                 display = string.Join(" + ", regions);
-                key = $"x:{home.RegionId}";
+                key = legacy ? $"x:{home.RegionId}" : $"x6:{string.Join(",", regions)}";
                 locations = regions;
                 return true;
             }
@@ -142,7 +143,7 @@ public sealed class PriceService : IDisposable
 
     public PriceLookup Lookup(PriceRequest req, bool refresh = false)
     {
-        if (!ResolveScope(req.Scope, req.Target, out var display, out var keyDisc, out var locations, out var error))
+        if (!ResolveScope(req.Scope, req.Target, out var display, out var keyDisc, out var locations, out var error, req.Legacy))
             return new PriceLookup(new(), new(), error);
 
         var ready = new Dictionary<uint, ItemPrices>();

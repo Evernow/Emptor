@@ -10,7 +10,7 @@ using Emptor.Pricing;
 
 namespace Emptor.Gui;
 
-public sealed class ConfigWindow : Window, IDisposable
+public sealed partial class ConfigWindow : Window, IDisposable
 {
     private static readonly string[] QualityLabels = { "Either", "NQ only", "HQ only" };
     private static readonly string[] OvershootLabels = { "Buy anyway", "Skip big stacks", "Limit %" };
@@ -20,9 +20,13 @@ public sealed class ConfigWindow : Window, IDisposable
     private const int MaxLog = 200;
 
     private string nameFilter = string.Empty;
+    private bool selectTripTab;
+
+    /// <summary>Bring the Trip tab to the front on the next draw.</summary>
+    public void SelectTripTab() => selectTripTab = true;
 
     // Prices tab state
-    private static readonly string[] ScopeLabels = { "World", "Data centre", "Region", "Reachable (region + Materia)" };
+    private static readonly string[] ScopeLabels = { "World", "Data centre", "Region", "Travel regions (see Settings)" };
     private string priceItemInput = string.Empty;
     private int priceScopeIdx = 1;
     private string priceTarget = string.Empty;
@@ -70,9 +74,29 @@ public sealed class ConfigWindow : Window, IDisposable
                 ImGui.EndTabItem();
             }
 
+            var tripFlags = selectTripTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+            selectTripTab = false;
+            if (ImGui.BeginTabItem("Trip", tripFlags))
+            {
+                DrawTrip();
+                ImGui.EndTabItem();
+            }
+
             if (ImGui.BeginTabItem("Prices"))
             {
                 DrawPrices();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Settings"))
+            {
+                DrawSettings();
+                ImGui.EndTabItem();
+            }
+
+            if (Config.ShowSelfTests && ImGui.BeginTabItem("Self-test"))
+            {
+                DrawSelfTests();
                 ImGui.EndTabItem();
             }
 
@@ -238,8 +262,8 @@ public sealed class ConfigWindow : Window, IDisposable
                 Config.Save();
             }
 
-            // World to travel to first — only worlds the character can reach
-            // (home region's data centres + Materia).
+            // World to travel to first — worlds in the travel regions chosen in
+            // Settings (home region by default).
             var worlds = Worlds.ReachableWorlds();
             var wNames = new string[worlds.Count + 1];
             wNames[0] = "Current world";

@@ -64,6 +64,9 @@ public static class HumanTiming
     /// <summary>Realise there's no board here and decide to head to one.</summary>
     public static TimeSpan DecideToTravel() => Draw(1000, 0.5, 400, 4500);
 
+    /// <summary>Pause between two stops of a shopping trip (look at the list, decide to move on).</summary>
+    public static TimeSpan BetweenTripLegs() => Draw(3800, 0.5, 1500, 14000);
+
     // ---- internals -------------------------------------------------
 
     private static readonly Random Rng = new();
