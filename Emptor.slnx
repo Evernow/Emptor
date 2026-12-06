@@ -1,3 +1,5 @@
 <Solution>
   <Project Path="Emptor/Emptor.csproj" />
+  <Project Path="Emptor.LoadCheck/Emptor.LoadCheck.csproj" />
+  <Project Path="Emptor.Tests/Emptor.Tests.csproj" />
 </Solution>
