@@ -7,6 +7,8 @@ using Dalamud.Game.Network.Structures;
 using Dalamud.Plugin.Services;
 using Emptor.Capture;
 using Emptor.GameData;
+using Emptor.Logging;
+using Emptor.Planning;
 
 namespace Emptor.Buying;
 
@@ -34,7 +36,7 @@ public sealed class MarketBuyRunner : IDisposable
     private enum Phase
     {
         Idle, ItemNext, ItemBegin, BlockedWait,
-        WorldTravel, WorldTravelWait, ReturnHome, ReturnHomeWait,
+        WorldTravel, GatewayWalk, GatewayWait, WorldTravelWait, ReturnHome, ReturnHomeWait,
         Dismount, LocateBoard, TravelToBoard, TravelWait, ApproachAnchor, NavmeshWait, NavigateBoard, InteractBoard, BoardOpenWait,
         Think,
         PrepSearch, TypeSearch, SubmitSearch, SearchWait,
@@ -47,8 +49,11 @@ public sealed class MarketBuyRunner : IDisposable
     private static readonly TimeSpan DismountTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(14);
     private static readonly TimeSpan ListingsTimeout = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan ListingsStable = TimeSpan.FromMilliseconds(700);
     private static readonly TimeSpan ConfirmTimeout = TimeSpan.FromSeconds(8);
+    // Ticking the equip checkbox enables OK within a frame or two.
+    private static readonly TimeSpan ConfirmTickTimeout = TimeSpan.FromSeconds(3);
+    // Box ticked but OK still greyed this long after the tick: enable OK and press it.
+    private static readonly TimeSpan EquipForceAfter = TimeSpan.FromSeconds(1.5);
     private static readonly TimeSpan BlockedTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan LifestreamTravelTimeout = TimeSpan.FromSeconds(150);
     // After we've clearly arrived (zone changed, settled), how long to let the
@@ -66,8 +71,21 @@ public sealed class MarketBuyRunner : IDisposable
     private static readonly TimeSpan LifestreamSettle = TimeSpan.FromSeconds(2.5);
     // The zone navmesh takes a few seconds to build right after a teleport.
     private static readonly TimeSpan NavmeshBuildTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan GatewayTimeout = TimeSpan.FromSeconds(45);
 
     private readonly PurchaseConfirmationWatcher watcher = new();
+    // The confirm dialog our purchase click raised, and the equip-checkbox steps on it.
+    private string? confirmPrompt;
+    private bool equipPrompt, equipTickSent, equipTicked, equipForce;
+    private string? lastDumpedPrompt;
+
+    private static int equipConfirms, equipSeen;
+
+    /// <summary>How many "can't equip" dialogs Emptor has seen after its own purchase click since load. For the self-test.</summary>
+    public static int EquipPromptsSeen => equipSeen;
+
+    /// <summary>How many "can't equip" dialogs Emptor has ticked and confirmed since load. For the self-test.</summary>
+    public static int EquipConfirms => equipConfirms;
     private readonly BehaviorRecorder recorder;
     private bool startedCaptureForThisOrder;
 
@@ -89,6 +107,17 @@ public sealed class MarketBuyRunner : IDisposable
     private int listingCountSeen;
     private DateTime listingCountChangedUtc;
 
+    // Listing ids received since the listings were opened. OfferingsReceived may fire off the framework thread.
+    private readonly HashSet<ulong> receivedListingIds = new();
+    // The last read had every announced listing; only such a read becomes SeenListings.
+    private bool listingsComplete;
+    // One re-read per item after a staging failure.
+    private bool listingsRereadUsed;
+    private (int Listings, int Acceptable)? rereadBefore;
+
+    // Walking to a board (route check, progress, recovery)
+    private readonly BoardWalker walker = new();
+
     // Lifestream "/li ..." travel to a board
     private bool triedLifestreamThisItem;
     private bool lifestreamTravelActive;
@@ -99,6 +128,23 @@ public sealed class MarketBuyRunner : IDisposable
     private DateTime travelArrivedUtc;
     private DateTime lifestreamLastBusyUtc;
     private Vector3 anchorTarget;
+
+    // cheapest board and the aethernet before a world hop (order-scoped)
+    private BoardChoice? chosenBoard;
+    private bool boardChosen;
+    private bool gatewayDone;
+    private GatewayStep? gatewayStep;
+
+    // learned timings
+    private DateTime hopStartUtc;
+    private uint hopStartRegion;
+    private DateTime boardTravelStartUtc;
+    private string? boardTravelKind;
+    private DateTime walkStartUtc;
+    private DateTime openStartUtc;
+    private DateTime searchStartUtc;
+    private DateTime purchaseStartUtc;
+    private bool purchaseVerified;
 
     // world / DC travel (order-scoped)
     private bool worldTravelDone;
@@ -132,13 +178,18 @@ public sealed class MarketBuyRunner : IDisposable
     private CandidateListing staged;
 
     public event Action<BuyOrder>? OrderFinished;
+    /// <summary>Run messages: the log file and the window.</summary>
     public Action<string>? Log;
+
+    /// <summary>The window only (Diag lines are already in the log file).</summary>
+    public Action<string>? LogWindow;
 
     public MarketBuyRunner(BehaviorRecorder recorder)
     {
         this.recorder = recorder;
         Plugin.MarketBoard.PurchaseRequested += OnPurchaseRequested;
         Plugin.MarketBoard.ItemPurchased += OnItemPurchased;
+        Plugin.MarketBoard.OfferingsReceived += OnOfferings;
         Plugin.Framework.Update += OnUpdate;
     }
 
@@ -250,10 +301,15 @@ public sealed class MarketBuyRunner : IDisposable
         travelDestLabel = null;
         worldTravelDone = false;
         worldHopped = false;
+        chosenBoard = null;
+        boardChosen = false;
+        gatewayDone = false;
+        gatewayStep = null;
         homeWorldId = Worlds.HomeWorld()?.Id ?? 0;
         travelAttempt = 0;
         travelDeadlineUtc = default;
         travelRetryAtUtc = default;
+        ResetStepTimers();
         Goto(Phase.ItemNext);
 
         startedCaptureForThisOrder = false;
@@ -289,12 +345,28 @@ public sealed class MarketBuyRunner : IDisposable
     {
         Plugin.MarketBoard.PurchaseRequested -= OnPurchaseRequested;
         Plugin.MarketBoard.ItemPurchased -= OnItemPurchased;
+        Plugin.MarketBoard.OfferingsReceived -= OnOfferings;
         Plugin.Framework.Update -= OnUpdate;
     }
 
     private void OnPurchaseRequested(IMarketBoardPurchaseHandler handler) => watcher.OnPurchaseRequested(handler);
 
     private void OnItemPurchased(IMarketBoardPurchase purchase) => watcher.OnItemPurchased(purchase, GameState.GetGil());
+
+    private void OnOfferings(IMarketBoardCurrentOfferings offerings)
+    {
+        var wanted = resolvedItemId;
+        lock (receivedListingIds)
+            foreach (var l in offerings.ItemListings)
+                if (l.ItemId == wanted)
+                    receivedListingIds.Add(l.ListingId);
+    }
+
+    private int ReceivedListings()
+    {
+        lock (receivedListingIds)
+            return receivedListingIds.Count;
+    }
 
     // ---- state machine -------------------------------------------------
 
@@ -339,6 +411,8 @@ public sealed class MarketBuyRunner : IDisposable
                 order.Items.Add(result);
                 acceptable = new();
                 rejected = new();
+                listingsRereadUsed = false;
+                rereadBefore = null;
                 boughtQty = 0;
                 retypeCount = 0;
                 triedLifestreamThisItem = false;
@@ -358,6 +432,22 @@ public sealed class MarketBuyRunner : IDisposable
                 }
                 result!.ItemId = resolvedItemId;
                 result.ItemName = ItemResolver.GetName(resolvedItemId);
+
+                if (item.Quantity > 0 && ItemResolver.IsUnique(resolvedItemId))
+                {
+                    var held = Inventory.Held(resolvedItemId);
+                    var note = UniqueRules.Note(result.ItemName, item.Quantity, held);
+                    var cap = UniqueRules.Cap(item.Quantity, held);
+                    if (cap == 0)
+                    {
+                        // One line: the note already says why it stops.
+                        StopItem(StopReason.UniqueHeld, "Unique item: you already have one.", note);
+                        return;
+                    }
+                    if (note is not null)
+                        Log?.Invoke(note);
+                    item.Quantity = cap;
+                }
 
                 // World / data-centre travel happens once, before anything
                 // board-related. skipTravel means "use the board I'm at" — no hop.
@@ -438,9 +528,14 @@ public sealed class MarketBuyRunner : IDisposable
                     return;
                 }
 
-                if (!Worlds.IsReachable(target))
+                if (order!.Request.V5WorldRule && !Worlds.IsReachableV5(target))
                 {
                     FailOrder($"{target.Name} ({target.DcName}) isn't reachable — data-centre travel only covers your home region's data centres and Materia.");
+                    return;
+                }
+                if (!order.Request.V5WorldRule && !Worlds.IsReachable(target))
+                {
+                    FailOrder($"{target.Name} ({target.DcName}, {target.RegionName}) isn't reachable: your character can't travel to that region.");
                     return;
                 }
                 if (!Lifestream.CanVisitSameDc(target.Name) && !Lifestream.CanVisitCrossDc(target.Name))
@@ -456,6 +551,13 @@ public sealed class MarketBuyRunner : IDisposable
                     return;
                 }
 
+                if (order.Request.CheapestBoard && !gatewayDone)
+                {
+                    gatewayDone = true;
+                    if (StartGatewayDetour())
+                        return;
+                }
+
                 if (!Lifestream.ChangeWorld(target.Name))
                 {
                     FailOrder($"Lifestream refused travel to {target.Name}.");
@@ -465,11 +567,66 @@ public sealed class MarketBuyRunner : IDisposable
                 travelAttempt++;
                 targetWorldId = target.Id;
                 worldTravelStartWorld = cur?.Id ?? 0;
+                hopStartUtc = DateTime.UtcNow;
+                hopStartRegion = cur?.RegionId ?? 0;
                 worldTravelLastSignalUtc = DateTime.UtcNow;
                 travelArrivedUtc = default;
                 travelRetryAtUtc = default;
                 Log?.Invoke($"{(travelAttempt > 1 ? $"Retry {travelAttempt - 1}: t" : "T")}ravelling to world {target.Name}…");
                 Goto(Phase.WorldTravelWait);
+                return;
+            }
+
+            case Phase.GatewayWalk:
+            {
+                if (CancelledNow()) { walker.Stop(); FailOrder("Cancelled before world travel."); return; }
+                var step = gatewayStep!;
+                var dist = Vector3.Distance(GameState.PlayerPosition(), step.WalkTo.Position);
+                switch (walker.Update(dist))
+                {
+                    case BoardWalker.Status.Arrived:
+                        Navigation.Stop();
+                        if (step.AethernetTo == 0)
+                        {
+                            Diag($"Gateway: within reach of {step.WalkTo.Name} -> WorldTravel");
+                            Goto(Phase.WorldTravel);
+                            return;
+                        }
+                        if (!Lifestream.AethernetTo(step.AethernetTo))
+                        {
+                            Diag($"Gateway: Lifestream refused the aethernet to {Aetherytes.NameOf(step.AethernetTo)}; Lifestream will teleport instead.");
+                            Goto(Phase.WorldTravel);
+                            return;
+                        }
+                        Diag($"Gateway: aethernet {step.WalkTo.Name} -> {Aetherytes.NameOf(step.AethernetTo)}");
+                        travelStartTerritory = GameState.TerritoryId;
+                        Goto(Phase.GatewayWait);
+                        return;
+                    case BoardWalker.Status.Failed:
+                        Diag($"Gateway: walk failed ({walker.FailReason}); Lifestream will teleport instead.");
+                        Goto(Phase.WorldTravel);
+                        return;
+                }
+                return;
+            }
+
+            case Phase.GatewayWait:
+            {
+                if (CancelledNow()) { FailOrder("Cancelled before world travel."); return; }
+                var gate = Aetherytes.Spot(gatewayStep!.AethernetTo);
+                var there = gate is not null && GameState.TerritoryId == gate.TerritoryId && !GameState.IsBetweenAreas
+                    && Vector3.Distance(GameState.PlayerPosition(), gate.Position) <= BoardChooser.GatewayWalkRange;
+                if (there && !Lifestream.IsBusy() && Elapsed > LifestreamSettle)
+                {
+                    Diag($"Gateway: at {gate!.Name} -> WorldTravel");
+                    Goto(Phase.WorldTravel);
+                    return;
+                }
+                if (Elapsed > GatewayTimeout)
+                {
+                    Diag($"Gateway: no arrival after {GatewayTimeout.TotalSeconds:0}s; Lifestream will teleport instead. {Snap()}");
+                    Goto(Phase.WorldTravel);
+                }
                 return;
             }
 
@@ -486,6 +643,9 @@ public sealed class MarketBuyRunner : IDisposable
                         worldTravelDone = true;
                         worldHopped = true;
                         travelArrivedUtc = default;
+                        if (hopStartUtc != default && Worlds.ById(targetWorldId)?.RegionId == hopStartRegion)
+                            LearnedTimings.Record(TimingLearner.WorldHop, DateTime.UtcNow - hopStartUtc);
+                        hopStartUtc = default;
                         Log?.Invoke($"Arrived on {Worlds.ById(targetWorldId)?.Name ?? "the target world"}.");
                         Goto(Phase.ItemBegin);
                     }
@@ -675,7 +835,10 @@ public sealed class MarketBuyRunner : IDisposable
                     }
                     Diag($"LocateBoard: board {dist:0}y away, vnavmesh ready -> walk (NavigateBoard)");
                     boardApproachStartPos = GameState.PlayerPosition();
-                    Navigation.MoveCloseTo(board.Position, 3.4f);
+                    walker.Diag = Diag;
+                    walker.Log = m => Log?.Invoke(m);
+                    walker.Start(board.Position, MarketBoardLocator.InteractDistance);
+                    walkStartUtc = DateTime.UtcNow;
                     Goto(Phase.NavigateBoard);
                     return;
                 }
@@ -736,6 +899,11 @@ public sealed class MarketBuyRunner : IDisposable
                         $"Unknown city \"{wanted}\" — known: {MarketCities.KnownKeys()}.");
                     return;
                 }
+                if (city is null && order.Request.CheapestBoard)
+                {
+                    ChooseBoard();
+                    city = MarketCities.Resolve(chosenBoard?.Option.Key);
+                }
 
                 // Let any prior Lifestream action (e.g. the caller's world hop)
                 // wind down before we issue our own command.
@@ -756,7 +924,7 @@ public sealed class MarketBuyRunner : IDisposable
                 }
 
                 var arg = city?.LifestreamArg ?? "mb";
-                var dest = city is null ? "a Market Board (\"/li mb\")" : $"the {city.Display} Market Board";
+                var dest = city is null ? "a Market Board (\"/li mb\")" : BoardName(city.Display);
                 travelDestLabel = city is null ? null : $"{city.Display}";
 
                 Diag($"TravelToBoard: city={city?.Key ?? "(default)"} route={city?.RouteKind.ToString() ?? "LiMarketBoard"} "
@@ -777,6 +945,8 @@ public sealed class MarketBuyRunner : IDisposable
                 lifestreamLastBusyUtc = DateTime.UtcNow;
                 travelArrivedUtc = default;
                 travelRetryAtUtc = default;
+                boardTravelStartUtc = DateTime.UtcNow;
+                boardTravelKind = BoardTravelKind(city);
                 Log?.Invoke($"{(travelAttempt > 1 ? $"Retry {travelAttempt - 1}: " : "No board nearby — ")}travelling to {dest}.");
                 Goto(Phase.TravelWait);
                 return;
@@ -803,6 +973,7 @@ public sealed class MarketBuyRunner : IDisposable
                 {
                     Diag("TravelWait: board opened at a real board -> LocateBoard");
                     lifestreamTravelActive = false;
+                    LearnBoardTravel();
                     Goto(Phase.LocateBoard);
                     return;
                 }
@@ -818,6 +989,7 @@ public sealed class MarketBuyRunner : IDisposable
                     Diag($"TravelWait: Lifestream idle {LifestreamSettle.TotalSeconds:0.#}s, board \"{arrivedBoard.Name.TextValue}\" "
                          + $"{MarketBoardLocator.DistanceTo(arrivedBoard) ?? -1f:0}y away -> LocateBoard. {Snap()}");
                     lifestreamTravelActive = false;
+                    LearnBoardTravel();
                     Goto(Phase.LocateBoard);
                     return;
                 }
@@ -853,7 +1025,7 @@ public sealed class MarketBuyRunner : IDisposable
 
                     // Still nothing loaded — if we have a known board spot for this
                     // city and can walk, head there and let it stream in.
-                    var city = MarketCities.Resolve(order!.Request.City);
+                    var city = MarketCities.Resolve(order!.Request.City) ?? MarketCities.Resolve(chosenBoard?.Option.Key);
                     if (city?.Anchor is { } anchor
                         && GameState.TerritoryId == city.AnchorTerritory
                         && Plugin.Instance.Configuration.UseNavigation
@@ -916,7 +1088,7 @@ public sealed class MarketBuyRunner : IDisposable
                 {
                     Navigation.Stop();
                     StopItem(StopReason.TravelFailed,
-                        $"Walked to the {travelDestLabel ?? "city"} Market Board spot but no board object appeared — the anchor may be wrong.");
+                        $"Walked to {BoardName(travelDestLabel ?? "city")} spot but no board object appeared — the anchor may be wrong.");
                     return;
                 }
                 if (Elapsed > NavigateTimeout)
@@ -930,22 +1102,35 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.NavigateBoard:
             {
-                if (CancelledNow()) { Navigation.Stop(); StopItem(StopReason.Cancelled, "Cancelled while walking."); return; }
+                if (CancelledNow()) { walker.Stop(); StopItem(StopReason.Cancelled, "Cancelled while walking."); return; }
                 var dist = board is null ? 999f : MarketBoardLocator.DistanceTo(board) ?? 999f;
                 Heartbeat($"walking — {dist:0}y to go, navRunning={Navigation.IsRunning()}");
-                if (dist <= MarketBoardLocator.InteractDistance)
+                switch (walker.Update(dist))
                 {
-                    Navigation.Stop();
-                    Diag($"NavigateBoard: reached the board ({dist:0}y) -> interact");
-                    boardApproachStartPos = GameState.PlayerPosition(); // reset guard baseline after the walk
-                    ThinkThen(HumanTiming.BeforeInteractBoard(), Phase.InteractBoard, "before-interact");
-                    return;
-                }
-                if (Elapsed > NavigateTimeout || (!Navigation.IsRunning() && Elapsed > TimeSpan.FromSeconds(3)))
-                {
-                    Navigation.Stop();
-                    Diag($"NavigateBoard: giving up — {dist:0}y from board, navRunning={Navigation.IsRunning()}, {(long)Elapsed.TotalSeconds}s elapsed. {Snap()}");
-                    StopItem(StopReason.OpenFailed, $"Navigation stopped {dist:0}y from the Market Board.");
+                    case BoardWalker.Status.Arrived:
+                        Navigation.Stop();
+                        if (walkStartUtc != default)
+                            LearnedTimings.Record(TimingLearner.Walk, DateTime.UtcNow - walkStartUtc);
+                        walkStartUtc = default;
+                        Diag($"NavigateBoard: reached the board ({dist:0}y) -> interact");
+                        boardApproachStartPos = GameState.PlayerPosition(); // reset guard baseline after the walk
+                        ThinkThen(HumanTiming.BeforeInteractBoard(), Phase.InteractBoard, "before-interact");
+                        return;
+
+                    case BoardWalker.Status.Failed:
+                        var why = walker.FailReason ?? "Couldn't walk to the Market Board.";
+                        if (!order!.Request.SkipTravel && !triedLifestreamThisItem
+                            && Plugin.Instance.Configuration.UseLifestreamTravel && Lifestream.Available)
+                        {
+                            Diag($"NavigateBoard: walk failed ({why}) -> travel with Lifestream. {Snap()}");
+                            Log?.Invoke($"{why} Travelling with Lifestream instead.");
+                            BeginTravelRetries();
+                            ThinkThen(HumanTiming.DecideToTravel(), Phase.TravelToBoard, "decide-travel");
+                            return;
+                        }
+                        Diag($"NavigateBoard: giving up. {why} {Snap()}");
+                        StopItem(StopReason.OpenFailed, why);
+                        return;
                 }
                 return;
             }
@@ -967,6 +1152,9 @@ public sealed class MarketBuyRunner : IDisposable
                 if (MarketBoardUi.IsBoardOpen())
                 {
                     Diag("BoardOpenWait: board window is open -> search");
+                    if (openStartUtc != default)
+                        LearnedTimings.Record(TimingLearner.OpenBoard, DateTime.UtcNow - openStartUtc);
+                    openStartUtc = default;
                     ThinkThen(HumanTiming.OrientAfterOpen(), Phase.PrepSearch, "orient");
                     return;
                 }
@@ -1106,6 +1294,8 @@ public sealed class MarketBuyRunner : IDisposable
                 var p = MarketBoardUi.GetSearchProgress(resolvedItemId);
                 if (p.ExactIndex >= 0 && MarketBoardUi.OpenListingsForResultRow(p.ExactIndex))
                 {
+                    lock (receivedListingIds)
+                        receivedListingIds.Clear();
                     listingCountSeen = -1;
                     listingCountChangedUtc = DateTime.UtcNow;
                     Goto(Phase.ListingsWait);
@@ -1119,7 +1309,8 @@ public sealed class MarketBuyRunner : IDisposable
             case Phase.ListingsWait:
             {
                 var s = MarketBoardUi.GetListingsState();
-                Heartbeat($"listings avail={s.Available} itemId={s.ItemId} count={s.ListingCount}");
+                var received = ReceivedListings();
+                Heartbeat($"listings avail={s.Available} itemId={s.ItemId} count={s.ListingCount} received={received}");
                 if (s.Available && s.ItemId == resolvedItemId)
                 {
                     if (s.ListingCount != listingCountSeen)
@@ -1127,17 +1318,23 @@ public sealed class MarketBuyRunner : IDisposable
                         listingCountSeen = s.ListingCount;
                         listingCountChangedUtc = DateTime.UtcNow;
                     }
-                    var stable = DateTime.UtcNow - listingCountChangedUtc >= ListingsStable;
-                    if (s.ListingCount > 0 && (stable || Elapsed > TimeSpan.FromSeconds(5)))
+                    switch (ListingsGate.Decide(s.ListingCount, received, DateTime.UtcNow - listingCountChangedUtc, Elapsed))
                     {
-                        Goto(Phase.Read);
-                        return;
-                    }
-                    if (s.ListingCount == 0 && stable && Elapsed > TimeSpan.FromSeconds(3))
-                    {
-                        RecordNextLowest();
-                        StopItem(StopReason.NoListings, "No listings for this item.");
-                        return;
+                        case ListingsDecision.Read:
+                            listingsComplete = true;
+                            Goto(Phase.Read);
+                            return;
+                        case ListingsDecision.ReadFallback:
+                            listingsComplete = false;
+                            Diag($"ListingsWait: only {received} of {s.ListingCount} listings arrived in {ListingsGate.Fallback.TotalSeconds:0}s "
+                                 + "-> reading what arrived; not kept as seen listings");
+                            Goto(Phase.Read);
+                            return;
+                        case ListingsDecision.NoListings:
+                            RecordNextLowest();
+                            result!.SeenListings = new();
+                            StopItem(StopReason.NoListings, "No listings for this item.");
+                            return;
                     }
                 }
                 if (Elapsed > ListingsTimeout)
@@ -1150,12 +1347,27 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.Read:
             {
-                var raw = ListingReader.ReadRaw(resolvedItemId);
+                List<ulong> ids;
+                lock (receivedListingIds)
+                    ids = receivedListingIds.ToList();
+                var raw = ListingsGate.FromThisSearch(ListingReader.ReadRaw(resolvedItemId), l => l.ListingId, ids, out var skipped);
                 var ranked = ListingReader.RankByPrice(raw, item!.Quality);
-                acceptable = ranked.Where(l => l.UnitPrice <= item.MaxUnitPrice).ToList();
+                acceptable = ranked.Where(l => l.UnitPrice <= item.MaxUnitPrice && !boughtListingIds.Contains(l.ListingId)).ToList();
+                if (listingsComplete)
+                    result!.SeenListings = ranked.Where(l => !boughtListingIds.Contains(l.ListingId))
+                        .Select(l => new SeenListing(l.ListingId, l.UnitPrice, l.Quantity, l.Hq)).ToList();
                 rejected = ranked.Where(l => l.UnitPrice > item.MaxUnitPrice).ToList();
                 Diag($"Read: {ranked.Count} listings, {acceptable.Count} <= {item.MaxUnitPrice}g ceiling, {rejected.Count} over. "
-                     + $"cheapest={(ranked.Count > 0 ? ranked.Min(l => l.UnitPrice) + "g" : "n/a")}");
+                     + $"cheapest={(ranked.Count > 0 ? ranked.Min(l => l.UnitPrice) + "g" : "n/a")}"
+                     + (skipped > 0 ? $"; skipped {skipped} cached row(s) from an earlier search" : string.Empty)
+                     + (listingsComplete ? string.Empty : "; incomplete, not kept as seen listings"));
+                if (rereadBefore is { } before)
+                {
+                    Diag($"Re-read: before {before.Listings} listings, {before.Acceptable} acceptable; after {ranked.Count} listings, {acceptable.Count} acceptable");
+                    rereadBefore = null;
+                    Goto(Phase.ChooseAndStage);
+                    return;
+                }
 
                 if (item.Quantity <= 0)
                 {
@@ -1164,7 +1376,8 @@ public sealed class MarketBuyRunner : IDisposable
                         UnitPrice = l.UnitPrice, Quantity = l.Quantity, Hq = l.Hq, TotalGil = l.StackCost,
                     }).ToList();
                     RecordNextLowest();
-                    StopItem(ranked.Count == 0 ? StopReason.NoListings : StopReason.QuantityMet, "Discovery only.");
+                    StopItem(ranked.Count == 0 ? StopReason.NoListings : StopReason.QuantityMet, "Discovery only.",
+                        $"{result.ItemName}: {(ranked.Count == 0 ? "no listings" : $"read {ranked.Count} listing(s)")}; a look-only order buys nothing.");
                     return;
                 }
 
@@ -1214,13 +1427,26 @@ public sealed class MarketBuyRunner : IDisposable
                 var diag = MarketBoardUi.BeginPurchase(staged);
                 if (diag is not null)
                 {
-                    Log?.Invoke($"Stage failed: {diag}");
                     acceptable.Remove(staged);
+                    if (!listingsRereadUsed)
+                    {
+                        // The cache moved under us: read it again rather than dropping one row at a time.
+                        listingsRereadUsed = true;
+                        Log?.Invoke($"Stage failed: {diag} Reading the listings again.");
+                        rereadBefore = (acceptable.Count + rejected.Count + 1, acceptable.Count + 1);
+                        listingCountSeen = -1;
+                        listingCountChangedUtc = DateTime.UtcNow;
+                        Goto(Phase.ListingsWait);
+                        return;
+                    }
+                    Diag($"Stage failed again: {diag}");
                     Goto(Phase.ChooseAndStage);
                     return;
                 }
 
                 watcher.Arm(staged, stagedGil);
+                confirmPrompt = lastDumpedPrompt = null;
+                equipPrompt = equipTickSent = equipTicked = equipForce = false;
                 Goto(Phase.ConfirmWait);
                 return;
             }
@@ -1230,8 +1456,21 @@ public sealed class MarketBuyRunner : IDisposable
                 var yn = MarketBoardUi.GetYesNoState();
                 if (yn.Visible)
                 {
-                    if (LooksLikePurchasePrompt(yn.PromptText))
+                    confirmPrompt = yn.PromptText;
+                    DumpYesNo(yn.PromptText);
+                    var kind = ConfirmPrompt.Classify(yn.PromptText, yn.CheckBoxShown, yn.CheckBoxText, yn.YesEnabled, LooksLikePurchasePrompt(yn.PromptText),
+                        ConfirmPrompt.EquipPrompts(), ConfirmPrompt.EquipCheckBoxText());
+                    if (yn.CheckBoxShown || kind == ConfirmPrompt.Kind.EquipCheckBox)
+                        Diag($"Confirm prompt with a checkbox: \"{yn.PromptText}\" / \"{yn.CheckBoxText}\" (ticked={yn.CheckBoxChecked}, OK enabled={yn.YesEnabled}) -> {kind}");
+                    if (kind == ConfirmPrompt.Kind.Purchase)
                     {
+                        ThinkThen(HumanTiming.ReadConfirmPrompt() + HumanTiming.ReachForButton(), Phase.ConfirmYes, "read-prompt");
+                    }
+                    else if (kind == ConfirmPrompt.Kind.EquipCheckBox)
+                    {
+                        System.Threading.Interlocked.Increment(ref equipSeen);
+                        // Same phase as a plain prompt (status texts unchanged); ConfirmYes ticks first.
+                        equipPrompt = true;
                         ThinkThen(HumanTiming.ReadConfirmPrompt() + HumanTiming.ReachForButton(), Phase.ConfirmYes, "read-prompt");
                     }
                     else
@@ -1254,6 +1493,13 @@ public sealed class MarketBuyRunner : IDisposable
                 {
                     watcher.Disarm();
                     RecordNextLowest();
+                    // The game refuses a second unique item before any prompt.
+                    if (ItemResolver.IsUnique(resolvedItemId) && Inventory.Held(resolvedItemId) > 0)
+                    {
+                        MarketBoardUi.ClearStagedPurchase();
+                        StopItem(StopReason.UniqueHeld, "The game refused it: you can hold only one of this unique item.");
+                        return;
+                    }
                     StopItem(StopReason.Indeterminate, "Purchase confirm dialog never appeared.");
                 }
                 return;
@@ -1261,14 +1507,79 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.ConfirmYes:
             {
-                if (MarketBoardUi.GetYesNoState().Visible)
-                    MarketBoardUi.AnswerYesNo(true);
+                var yn = MarketBoardUi.GetYesNoState();
+                if (equipPrompt && !equipTicked && yn.Visible)
+                {
+                    // "You cannot currently equip this item": OK is greyed out until the checkbox is ticked.
+                    if (yn.CheckBoxChecked && yn.YesEnabled)
+                    {
+                        equipTicked = true;
+                        ThinkThen(HumanTiming.ReachForButton(), Phase.ConfirmYes, "read-prompt");
+                        return;
+                    }
+                    if (!yn.CheckBoxChecked && !equipTickSent)
+                    {
+                        equipTickSent = MarketBoardUi.TickConfirmCheckBox();
+                        return;
+                    }
+                    if (yn.CheckBoxChecked && equipTickSent && Elapsed > EquipForceAfter)
+                    {
+                        Diag($"Equip checkbox ticked but OK still greyed; enabling OK: {MarketBoardUi.DescribeYesNo()}");
+                        equipTicked = equipForce = true;
+                        ThinkThen(HumanTiming.ReachForButton(), Phase.ConfirmYes, "read-prompt");
+                        return;
+                    }
+                    if (Elapsed > ConfirmTickTimeout)
+                    {
+                        Diag($"Equip checkbox didn't take: {MarketBoardUi.DescribeYesNo()}");
+                        CancelOurConfirmPrompt();
+                        watcher.Disarm();
+                        MarketBoardUi.ClearStagedPurchase();
+                        RecordNextLowest();
+                        StopItem(StopReason.PromptMismatch, "Couldn't tick the game's \"can't equip\" checkbox.",
+                            $"{result!.ItemName}: couldn't tick 'buy even though you can't equip it' (ticked={yn.CheckBoxChecked}, OK enabled={yn.YesEnabled}); cancelled the purchase.");
+                    }
+                    return;
+                }
+                if (yn.Visible)
+                {
+                    if (equipForce)
+                        MarketBoardUi.ForceYesWithBoxTicked();
+                    else
+                        MarketBoardUi.AnswerYesNo(true);
+                }
+                if (equipTicked)
+                {
+                    watcher.RestartDeadline();
+                    System.Threading.Interlocked.Increment(ref equipConfirms);
+                    Log?.Invoke($"{result!.ItemName}: ticked 'buy even though you can't equip it' and confirmed "
+                                + (equipForce ? "(OK stayed greyed after the tick; enabled it and pressed it)." : "(the tick enabled OK)."));
+                }
                 Goto(Phase.ResultWait);
                 return;
             }
 
             case Phase.ResultWait:
             {
+                // OK on the plain prompt can raise a second dialog, "You cannot currently equip this item",
+                // whose OK is greyed out until its checkbox is ticked. Only that one is handled here.
+                if (!equipPrompt && watcher.Outcome == PurchaseOutcome.Pending)
+                {
+                    var next = MarketBoardUi.GetYesNoState();
+                    if (next.Visible && next.PromptText != confirmPrompt)
+                    {
+                        DumpYesNo(next.PromptText);
+                        if (ConfirmPrompt.IsEquip(next.PromptText, next.CheckBoxShown, next.CheckBoxText,
+                                ConfirmPrompt.EquipPrompts(), ConfirmPrompt.EquipCheckBoxText()))
+                        {
+                            confirmPrompt = next.PromptText;
+                            equipPrompt = true;
+                            System.Threading.Interlocked.Increment(ref equipSeen);
+                            ThinkThen(HumanTiming.ReadConfirmPrompt() + HumanTiming.ReachForButton(), Phase.ConfirmYes, "read-prompt");
+                            return;
+                        }
+                    }
+                }
                 watcher.Tick();
                 switch (watcher.Outcome)
                 {
@@ -1281,6 +1592,7 @@ public sealed class MarketBuyRunner : IDisposable
                         boughtQty += qty;
                         boughtListingIds.Add(staged.ListingId);
                         acceptable.Remove(staged);
+                        result!.SeenListings?.RemoveAll(x => x.ListingId == staged.ListingId);
                         result!.PurchasedQuantity = boughtQty;
                         result.TotalGilSpent += watcher.GilSpent;
                         result.Purchases.Add(new PurchaseRecord
@@ -1289,6 +1601,7 @@ public sealed class MarketBuyRunner : IDisposable
                             TotalGil = watcher.GilSpent, RetainerId = staged.RetainerId.ToString(),
                         });
                         order!.TotalGilSpent += watcher.GilSpent;
+                        purchaseVerified = true;
                         Log?.Invoke($"Bought {qty}x {result.ItemName} @ {staged.UnitPrice:N0} ({watcher.GilSpent:N0} gil).");
                         watcher.Disarm();
                         MarketBoardUi.DismissDialogs();
@@ -1317,6 +1630,7 @@ public sealed class MarketBuyRunner : IDisposable
                         return;
 
                     default:
+                        CancelOurConfirmPrompt();
                         watcher.Disarm(); MarketBoardUi.ClearStagedPurchase(); RecordNextLowest();
                         StopItem(StopReason.Indeterminate, watcher.Message);
                         return;
@@ -1348,6 +1662,7 @@ public sealed class MarketBuyRunner : IDisposable
                 recorder.RunnerEvent("phase", new() { ["from"] = phase.ToString(), ["to"] = next.ToString() });
             Plugin.Log.Information($"[Emptor] phase {phase} -> {next}  ({(long)Elapsed.TotalMilliseconds}ms in {phase})");
         }
+        TimeSteps(next);
         phase = next;
         phaseEnteredUtc = DateTime.UtcNow;
         heartbeatUtc = DateTime.UtcNow;
@@ -1355,11 +1670,106 @@ public sealed class MarketBuyRunner : IDisposable
 
     private DateTime heartbeatUtc;
 
+    /// <summary>Search and purchase timings for the estimate: a search runs from PrepSearch to the listings read, a purchase from one ChooseAndStage to the next.</summary>
+    private void TimeSteps(Phase next)
+    {
+        var now = DateTime.UtcNow;
+        if (next == Phase.PrepSearch && searchStartUtc == default)
+            searchStartUtc = now;
+        if (next != Phase.ChooseAndStage)
+            return;
+        if (searchStartUtc != default)
+            LearnedTimings.Record(TimingLearner.PerItemSearch, now - searchStartUtc);
+        searchStartUtc = default;
+        if (purchaseVerified && purchaseStartUtc != default)
+            LearnedTimings.Record(TimingLearner.PerPurchase, now - purchaseStartUtc);
+        purchaseVerified = false;
+        purchaseStartUtc = now;
+    }
+
+    /// <summary>"the Ul'dah Market Board", "The Crystarium Market Board" (no "the The").</summary>
+    public static string BoardName(string city)
+        => city.StartsWith("The ", StringComparison.Ordinal) ? $"{city} Market Board" : $"the {city} Market Board";
+
+    /// <summary>A search or purchase timing never spans two items or two orders (a read-only order would leave one running).</summary>
+    private void ResetStepTimers()
+    {
+        searchStartUtc = default;
+        purchaseStartUtc = default;
+        purchaseVerified = false;
+    }
+
+    /// <summary>Teleport-only and aethernet-only trips to a board teach those steps; mixed ones teach nothing.</summary>
+    private string? BoardTravelKind(MarketCity? city)
+    {
+        if (chosenBoard is null || city is null || chosenBoard.Option.Key != city.Key)
+            return null;
+        var o = chosenBoard.Option;
+        var here = GameState.TerritoryId == o.AetheryteTerritory || GameState.TerritoryId == o.BoardTerritory;
+        if (here)
+            return o.NeedsAethernet && GameState.TerritoryId != o.BoardTerritory ? TimingLearner.Aethernet : null;
+        return o.NeedsAethernet ? null : TimingLearner.Teleport;
+    }
+
+    private void LearnBoardTravel()
+    {
+        if (boardTravelKind is not null && boardTravelStartUtc != default)
+            LearnedTimings.Record(boardTravelKind, DateTime.UtcNow - boardTravelStartUtc);
+        boardTravelKind = null;
+        boardTravelStartUtc = default;
+    }
+
+    /// <summary>Once per order: the cheapest board from here, logged with why.</summary>
+    private void ChooseBoard()
+    {
+        if (boardChosen)
+            return;
+        boardChosen = true;
+        chosenBoard = BoardPicker.Pick(order!.Request.MoreHopsAfter, LearnedTimings.Current());
+        if (chosenBoard is null)
+        {
+            Diag("TravelToBoard: no attuned city board could be priced -> \"/li mb\"");
+            return;
+        }
+        order.BoardNote = chosenBoard.Reason + ".";
+        Log?.Invoke(order.BoardNote);
+    }
+
+    /// <summary>
+    /// Before a world hop in Gridania, Limsa Lominsa or Ul'dah but out of Lifestream's
+    /// walking range of the world-change aetheryte: walk to the nearest spot and take
+    /// the free aethernet there, so Lifestream doesn't pay for a teleport.
+    /// </summary>
+    private bool StartGatewayDetour()
+    {
+        var step = BoardChooser.GatewayDetour(GameState.PlayerPosition(), Aetherytes.InTerritory(GameState.TerritoryId));
+        if (step is null)
+            return false;
+        if (!Plugin.Instance.Configuration.UseNavigation || !Navigation.Available || !Navigation.IsReady())
+        {
+            Diag($"Gateway: {step.WalkTo.Name} is the way to a world-change aetheryte, but navigation is unavailable; Lifestream will teleport.");
+            return false;
+        }
+        gatewayStep = step;
+        walker.Diag = Diag;
+        walker.Log = m => Log?.Invoke(m);
+        var reach = step.AethernetTo == 0 ? BoardChooser.GatewayWalkRange - 8f : BoardChooser.ShardUseFlat;
+        walker.Start(step.WalkTo.Position, reach, step.WalkTo.Name);
+        Diag($"Gateway: walking to {step.WalkTo.Name} ({Vector3.Distance(GameState.PlayerPosition(), step.WalkTo.Position):0}y)"
+             + (step.AethernetTo == 0 ? "" : $" for the aethernet to {Aetherytes.NameOf(step.AethernetTo)}"));
+        Log?.Invoke(step.AethernetTo == 0
+            ? $"Walking to {step.WalkTo.Name} for the world hop."
+            : $"Taking the aethernet to {Aetherytes.NameOf(step.AethernetTo)} for the world hop (free).");
+        Goto(Phase.GatewayWalk);
+        return true;
+    }
+
     /// <summary>Log to both the Dalamud log (persisted) and the config-window log.</summary>
     private void Diag(string msg)
     {
         Plugin.Log.Information($"[Emptor] {msg}");
-        Log?.Invoke(msg);
+        EmptorLog.Diag(msg);
+        LogWindow?.Invoke(msg);
     }
 
     /// <summary>Once every ~4s inside a polling phase, so a stall leaves a trail.</summary>
@@ -1432,7 +1842,7 @@ public sealed class MarketBuyRunner : IDisposable
         {
             travelBlockNoticeShown = true;
             Plugin.ChatGui.Print($"[Emptor] Can't teleport while {block} — waiting…");
-            Log?.Invoke($"Travel held: {block}.");
+            Log?.Invoke($"Travel waits: {LogText.Readable(block)}.");
         }
         return false;
     }
@@ -1461,6 +1871,8 @@ public sealed class MarketBuyRunner : IDisposable
         thinkTotalMs = delay.TotalMilliseconds;
         thinkReason = reason;
         thinkNext = next;
+        if (next == Phase.InteractBoard)
+            openStartUtc = thinkStartUtc;
         if (recorder.IsRecording)
             recorder.RunnerEvent("think", new() { ["reason"] = reason, ["ms"] = (long)delay.TotalMilliseconds, ["then"] = next.ToString() });
         Goto(Phase.Think);
@@ -1481,8 +1893,7 @@ public sealed class MarketBuyRunner : IDisposable
                     if (l.Quantity <= remaining) return l;
                     continue;
                 case OvershootPolicy.Limit:
-                    var cap = remaining + (int)Math.Ceiling(item.Quantity * (item.OvershootLimitPercent / 100.0));
-                    if (boughtQty + l.Quantity <= cap || l.Quantity <= remaining) return l;
+                    if (OvershootRules.LimitAllows(l.Quantity, remaining, item.Quantity, item.OvershootLimitPercent)) return l;
                     continue;
             }
         }
@@ -1516,11 +1927,13 @@ public sealed class MarketBuyRunner : IDisposable
         StopReason.OpenFailed,
     };
 
-    private void StopItem(StopReason reason, string message)
+    /// <param name="logLine">The log line instead of "item: reason - message"; the order's reply is unchanged.</param>
+    private void StopItem(StopReason reason, string message, string? logLine = null)
     {
+        ResetStepTimers();
         result!.StoppedReason = reason;
         Plugin.Log.Information($"[Emptor] STOP item {itemIndex + 1}/{order!.Request.Items.Count} \"{result.ItemName}\": {reason} — {message} (bought {boughtQty}/{item?.Quantity})");
-        Log?.Invoke($"{result.ItemName}: {reason} — {message}");
+        Log?.Invoke(logLine ?? $"{result.ItemName}: {LogText.StateAndReason(reason.ToString(), message)}");
 
         if (!purchaseRetried && !CancelledNow() && RetryableStopReasons.Contains(reason))
         {
@@ -1550,6 +1963,7 @@ public sealed class MarketBuyRunner : IDisposable
 
     private void FinishOrder(OrderState state, string message)
     {
+        ResetStepTimers();
         order!.State = state;
         order.Message = message;
         order.FinishedUtc = DateTime.UtcNow;
@@ -1558,14 +1972,21 @@ public sealed class MarketBuyRunner : IDisposable
         order = null;
         phase = Phase.Idle;
 
+        var summary = OrderSummary.Items(done);
         if (recorder.IsRecording)
-            recorder.RunnerEvent("order-finish", new() { ["orderId"] = done.OrderId, ["state"] = state.ToString(), ["gilSpent"] = done.TotalGilSpent });
+            recorder.RunnerEvent("order-finish", new()
+            {
+                ["orderId"] = done.OrderId, ["state"] = state.ToString(), ["gilSpent"] = done.TotalGilSpent,
+                ["world"] = Worlds.CurrentWorld()?.Name, ["board"] = done.BoardNote ?? done.Request.City,
+                ["items"] = summary.Select(s => s.ToCapture()).ToList(),
+            });
+        EmptorLog.Summary(OrderSummary.Line(done, Worlds.CurrentWorld()?.Name, summary));
         if (startedCaptureForThisOrder && recorder.IsRecording)
             Log?.Invoke(recorder.Stop());
         startedCaptureForThisOrder = false;
 
         Plugin.Log.Information($"[Emptor] ORDER {done.OrderId} {state} — {message} (spent {done.TotalGilSpent:N0} gil over {done.Items.Count} item(s))");
-        Log?.Invoke($"Order {done.OrderId}: {state} — {message}");
+        Log?.Invoke($"Order {done.OrderId}: {LogText.StateAndReason(state.ToString(), message)}");
         OrderFinished?.Invoke(done);
     }
 
@@ -1583,6 +2004,31 @@ public sealed class MarketBuyRunner : IDisposable
         SearchInput.RestorePartialMatch();
         if (Plugin.Instance.Configuration.HideBoardWhenFinished)
             MarketBoardUi.HideBoard();
+    }
+
+    /// <summary>
+    /// No answer to our purchase: if the confirm dialog we saw is still up (OK never took), press Cancel
+    /// so nothing is left on screen. Only that dialog; any other is left alone.
+    /// </summary>
+    private void CancelOurConfirmPrompt()
+    {
+        var yn = MarketBoardUi.GetYesNoState();
+        if (!yn.Visible || confirmPrompt is null || yn.PromptText != confirmPrompt)
+            return;
+        MarketBoardUi.AnswerYesNo(false);
+        var still = MarketBoardUi.GetYesNoState();
+        if (still.Visible && still.PromptText == confirmPrompt)
+            MarketBoardUi.CloseYesNo();
+        Diag($"Purchase confirm left open (ticked={yn.CheckBoxChecked}, OK enabled={yn.YesEnabled}): cancelled it{(still.Visible ? " and closed the window" : "")}.");
+    }
+
+    /// <summary>One DIAG line per dialog: what the game is actually showing.</summary>
+    private void DumpYesNo(string prompt)
+    {
+        if (prompt == lastDumpedPrompt)
+            return;
+        lastDumpedPrompt = prompt;
+        Diag($"Purchase dialog: {MarketBoardUi.DescribeYesNo()}");
     }
 
     private static bool LooksLikePurchasePrompt(string text)

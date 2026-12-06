@@ -7,7 +7,16 @@ listings run out. Targets vanilla (retail) FFXIV.
 
 - **In game** — `/emptor` opens a window with an editable shopping-list table
   and a **Start** button. The status panel narrates every step.
+- **Shopping trips** — paste a list (Teamcraft, Artisan, or plain text) into the
+  **Trip** tab (`/emptor trip`) and Emptor plans the cheapest set of worlds to buy
+  it on, travels to each with Lifestream, buys, and goes back where you started.
+  See [Shopping trips](#shopping-trips).
 - **From another plugin** — a Dalamud IPC API (see below).
+
+Current version: **0.3.0.0** (IPC API version 6). Travel needs
+[Lifestream](https://github.com/NightmareXIV/Lifestream); walking to a nearby
+board needs [vnavmesh](https://github.com/awgil/ffxiv_navmesh). Without them
+Emptor only buys at a board you're already standing at.
 
 Developed openly. Issues and PRs welcome.
 
@@ -45,7 +54,10 @@ Per shopping-list item the runner:
 
 1. Dismounts, finds a real **Market Board** object and interacts with it. If none
    is in range it will, when travel is allowed:
-   - walk to one within ~60 y with **vnavmesh**, and/or
+   - walk to one within ~60 y with **vnavmesh**. The board walker checks the
+     route really reaches the board, watches progress along it, and when the
+     walk stalls it rebuilds vnavmesh's map, jumps, and re-plans before giving
+     up; and/or
    - use **Lifestream** to travel to a board — `/li mb` (Ul'dah) by default, or a
      specific city's board when the request pins one (see `city` below),
    then interact. It never opens the board UI "cold" — if it still can't reach a
@@ -59,6 +71,15 @@ Per shopping-list item the runner:
    first.
 5. Buys whole listings cheapest-first (the market board sells whole stacks),
    confirming the "Purchase for X gil?" dialog, until the quantity is met.
+   - **Gear your current job can't wear**: the game asks a second time ("You
+     cannot currently equip this item") and greys out OK until you tick
+     "Purchase despite being unable to equip". Emptor ticks it and confirms.
+   - **Unique items**: if you already hold one (bags, armoury chest or
+     equipped; the chocobo saddlebags don't count), the item stops with
+     `UniqueHeld` instead of trying; a purchase the game refuses as unique stops
+     it the same way.
+   - A purchase dialog Emptor can't answer is cancelled and closed, never left
+     open.
 6. Records what it bought, the total gil, and the next-cheapest listing it did
    **not** buy.
 
@@ -74,7 +95,94 @@ If you need 20 and the cheapest listing is a stack of 50:
 - **Buy anyway** (default) — takes it, ends at 50.
 - **Skip big stacks** — only takes listings that fit the remaining need.
 - **Limit %** — takes an overshooting stack only if it exceeds the remaining need
-  by no more than the configured percentage.
+  by no more than the configured percentage of the requested quantity. (Before
+  v0.3 this check let almost any stack through; it now does what it says.)
+
+## Shopping trips
+
+The **Trip** tab turns a shopping list into a route across worlds.
+
+1. **Paste a list.** Accepted: Teamcraft "copy as text" and import links,
+   Artisan list exports, CSV with an `item,quantity` header, and plain lines such
+   as `3x Iron Ore`, `Iron Ore x3`, `Iron Ore 3`, `Iron Ore: 3`, `5057 3` (ids
+   work too). HQ markers (`HQ`, `(HQ)`, the game's HQ glyph) and progress counts
+   like `3/10` are understood. Teamcraft sections for crafted items ("Final
+   items", "Pre crafts") are left out by default; the preview lets you switch any
+   section back on. Ambiguous names show candidates to pick from. Lists can be
+   saved and reloaded, and the **Buy** tab's list can be pulled in.
+2. **Plan.** Emptor fetches per-listing data from Universalis for every world in
+   your travel regions, subtracts what's already in your bags, and picks worlds
+   with a greedy search plus swap/drop improvement. The cost of a plan is the gil
+   for the stacks it would buy (including the 5% market tax), plus a penalty for
+   stale listings, plus a fixed cost per hop:
+
+   | Preset | Hop, same region | Hop, other region |
+   |---|---|---|
+   | Cheapest | 200 | 2,000 |
+   | Balanced (default) | 500 | 8,000 |
+   | Fewest stops | 5,000 | 30,000 |
+   | Stay here | — | current world only |
+
+   Hop cost is per **region**, not per data centre: since all of a region can be
+   world-visited, hopping to another DC in your region counts as a plain world
+   hop and costs the same as one within your DC. The Settings call these
+   **Route style**, **Gil a hop in your region must save** and **Gil a hop to
+   another region must save**.
+
+   On each world Emptor uses the **cheapest board** to reach: it prices the
+   teleports to the attuned city boards from where you stand, and remembers
+   that Lifestream changes worlds only at Gridania, Limsa Lominsa or Ul'dah.
+   Pin a city with **Travel to** if you'd rather always use one.
+
+   There's no fixed number of stops: every extra world has to pay for itself,
+   so a long list naturally earns more stops than a short one (a hidden safety
+   cap of 15 stops a runaway route). To bound the trip instead, set **Max trip
+   time** (Settings or the Trip tab; off by default). Worlds that would push the
+   estimated trip (travel, boards, searches, purchases and the way back) past it
+   are left out, and the plan says so.
+3. **Estimate.** **Estimate & plan trip** shows a cost estimate before anything
+   moves: items, market tax, expected total, a high figure in case stale
+   listings have been bought out (stale stacks priced at the price tolerance
+   above), what buying it all where you stand would cost, gil left afterwards,
+   hops (in your region, to another region), searches and purchases, bag
+   slots, a rough time for the whole trip including the way back, and how it
+   will get back (with the teleport gil). The times start from measured
+   defaults and learn from your own trips.
+4. **Review.** The plan lists each stop, what to buy there, expected gil, the
+   savings against buying everything where you stand, a confidence marker for
+   stale data, items that can't be bought within your limits, and bag slots
+   needed. Copy it as text or as a Teamcraft link if you'd rather shop by hand.
+5. **Run.** Run the whole trip or one stop. While it runs, the tab shows the
+   time left and an ETA. After each stop Emptor reconciles what it actually
+   bought and re-plans the remainder if listings moved (**Re-plans when listings
+   are gone**, default 2). Pause, resume and cancel at any point. When it's done
+   it travels to the **end location** and prints a receipt in chat.
+6. **Still missing.** Anything the trip couldn't get is listed in a **Still
+   missing** box with the reason (for example, the cheapest listing a board
+   showed was over your limit, and where). **Plan a trip for the missing items**
+   starts a new plan for just those.
+
+**End location** (Settings → **When a trip ends**): where you started
+(default), stay where you finished, home world, your house, your FC house, or
+your apartment — the last three through Lifestream (`/li home`, `/li fc`,
+`/li apartment`).
+
+Going back to where you started works from cities and fields, housing wards,
+houses, apartments, inn rooms, the Firmament and the Island Sanctuary: Emptor
+records the spot when the trip begins, travels back to that world and zone, and
+walks the last stretch (**Walk back to the exact spot, up to** 120 yalms by
+default; 0 = don't). A trip can't start where the game doesn't allow
+teleporting out (duties, Eureka, PvP…). If the way back fails, **If it can't get
+back there** decides: stay where it finished (default), or cast Return to your
+home point.
+
+**Travel regions** (Settings): only your home region by default. Tick other
+regions to let plans cross into them. The game's own rules still apply: since
+1 December 2026 NA ↔ EU travel is open and everyone can visit Oceania; Japan can
+visit Oceania; Oceania stays in Oceania. Individual worlds can be excluded.
+These settings are for trips only: the v5 calls (`SubmitOrder`'s `world`,
+`GetReachableWorlds`, the `reachable` price scope) keep the v5 rule of your home
+region plus Materia.
 
 ## IPC API
 
@@ -82,8 +190,8 @@ Prefix `Emptor.`. All payloads are JSON strings. Job-based: submit, then poll.
 
 | Gate | Signature | Purpose |
 |---|---|---|
-| `Emptor.ApiVersion` | `Func<int>` | currently `5` |
-| `Emptor.IsBusy` | `Func<bool>` | an order is running |
+| `Emptor.ApiVersion` | `Func<int>` | currently `6` |
+| `Emptor.IsBusy` | `Func<bool>` | an order or a trip is running |
 | `Emptor.GetCities` | `Func<string>` | JSON array of `{key, display, route}` — valid `city` values |
 | `Emptor.GetReachableWorlds` | `Func<string>` | JSON: home/current world, region, and every DC + world the character can travel to |
 | `Emptor.SubmitOrder` | `Func<string,string>` | request JSON → order JSON (queued) |
@@ -91,6 +199,21 @@ Prefix `Emptor.`. All payloads are JSON strings. Job-based: submit, then poll.
 | `Emptor.CancelOrder` | `Func<string,bool>` | request stop |
 | `Emptor.OrderCompleted` | `Action<string>` | fires with the orderId on a terminal state |
 | `Emptor.LookupPrices` | `Func<string,string>` | Universalis price lookup — no Market Board needed (see [Prices](#prices)) |
+| `Emptor.ParseList` | `Func<string,string>` | pasted list text (or `{"text": "…"}`) → parsed items, sections, unresolved lines |
+| `Emptor.PlanTrip` | `Func<string,string>` | trip request JSON → plan JSON, or `{"state":"pending"}` while prices load (call again) |
+| `Emptor.EstimateTrip` | `Func<string,string>` | same input as `PlanTrip` (or `{"planId": "…"}`) → just the cost and time estimate; nothing is bought |
+| `Emptor.SubmitTrip` | `Func<string,string>` | `{"planId": "…", "onlyLeg": n?}` or a full trip request → trip JSON |
+| `Emptor.GetTrip` | `Func<string,string>` | tripId → trip JSON (live) |
+| `Emptor.PauseTrip` / `ResumeTrip` / `CancelTrip` | `Func<string,bool>` | control a trip |
+| `Emptor.TripCompleted` | `Action<string>` | fires with the tripId on a terminal state |
+
+See [Trip API](#trip-api) for the trip payloads.
+
+**Coming from v5 (v0.2.14.0)?** The v5 calls keep their request and reply
+shapes and texts. `ApiVersion` now returns `6`, `IsBusy` is also `true` while a
+trip runs, and orders get the buying fixes above: the board walker, the
+corrected `limit` overshoot, unique items (`UniqueHeld`), the "can't equip"
+tick, and closing a purchase dialog Emptor can't answer.
 
 ### Request
 
@@ -149,7 +272,8 @@ Prefix `Emptor.`. All payloads are JSON strings. Job-based: submit, then poll.
   world the character can reach — every data centre in the character's **home**
   region, plus **Materia** (a Materia character can only reach Materia). Anything
   else is rejected at submit time. Requires Lifestream; ignored when `skipTravel`
-  is set. `Emptor.GetReachableWorlds` lists exactly what's allowed.
+  is set. `Emptor.GetReachableWorlds` lists exactly what's allowed. (Trips can go
+  further: see **Travel regions** above.)
 - `returnToHomeWorld` (optional, default `false`) → after a `world` hop, travel
   back to the home world once the order finishes.
 
@@ -236,6 +360,7 @@ case-insensitively to be safe.
 |---|---|---|
 | bought everything | `QuantityMet` | — |
 | reached the board, bought 0–some | `PriceExceeded`, `NoListings`, `BudgetExceeded`, `Overshoot` | `purchasedQuantity`, `listingsExhausted`, `nextLowestUnitPrice` |
+| unique item | `UniqueHeld` | you already hold one (saddlebags don't count) or the game refused a second |
 | couldn't reach a board | `NoBoardInZone`, `TravelFailed`, `OpenFailed` | market unknown — retry later / elsewhere |
 | purchase went wrong | `SearchFailed`, `PromptMismatch`, `Indeterminate` | usually transient — retry (for `Indeterminate`, check inventory first — a buy packet went out but wasn't confirmed) |
 | precondition failed | `ItemUnresolved`, `Blocked` | bad name / stuck in a blocking condition too long |
@@ -264,6 +389,191 @@ var orderId = JsonDocument.Parse(orderJson).RootElement.GetProperty("orderId").G
 // later / on Emptor.OrderCompleted:
 var result = get.InvokeFunc(orderId);
 ```
+
+## Trip API
+
+**Request** (`PlanTrip`, or `SubmitTrip` to plan and start in one call):
+
+```json
+{
+  "clientRequestId": "my-plugin-42",
+  "items": [
+    { "itemName": "Iron Ore", "quantity": 60 },
+    { "itemId": 5, "quantity": 300, "maxUnitPrice": 80, "quality": "either",
+      "overshoot": "limit", "overshootLimitPercent": 25, "pinWorld": "Gilgamesh" }
+  ],
+  "preset": "balanced",
+  "regions": ["North-America"],
+  "excludeWorlds": ["Halicarnassus"],
+  "subtractInventory": true,
+  "totalGilBudget": 200000,
+  "endLocation": "startLocation",
+  "ifCantReturn": "stay",
+  "city": "limsa",
+  "refresh": false
+}
+```
+
+Everything but `items` is optional and falls back to the Settings values.
+Also accepted: `hopCostSameRegion`, `hopCostCrossRegion` (override the
+preset's values), `maxTripMinutes` (0 = no limit), `maxStops` (a hard cap on
+extra worlds; default 15), `priceTolerancePercent`, `maxListingAgeHours`,
+`city` (a board to use on every world, as in `GetCities`; omitted = the
+cheapest board). `preset`: `cheapest` · `balanced` · `fewestStops` · `stayHere`
+· `custom`. `endLocation`: `startLocation` · `stayWhereFinished` · `homeWorld` ·
+`home` · `freeCompany` · `apartment`. `ifCantReturn`: `stay` · `homePoint`.
+`regions` can only add regions the game allows (`North-America`, `Europe`,
+`Japan`, `Oceania`).
+
+**ParseList** — pasted text, or `{"text": "…"}` → `format`, `items[]`
+(`itemId`, `itemName`, `quantity`, `hq`), `sections[]` (`name`,
+`includedByDefault`, `itemLines`) and `lines[]` (`line`, `text`, `quantity`,
+`hq`, `section`, `status`, `itemId`, `itemName`, `candidates[]`). Bad JSON →
+`{ "error": "Invalid JSON: …" }`.
+
+**Plan reply** — `state: "ready"`, `planId`, `startWorld`, `endLocation`,
+`totalGil`, `stayHereGil`, `savings`, `stops`, `worldHops`, `crossRegionHops`,
+`bagSlotsNeeded`, `legs[]` (each with `world`, `datacenter`, `region`,
+`plannedGil`, `items[]`, and a ready-made `request` you can pass to
+`SubmitOrder` if you'd rather drive the stops yourself; a world outside
+`SubmitOrder`'s v5 world rule gets `requestNote` instead, pointing to
+`SubmitTrip` with `onlyLeg`), `unplannable[]`,
+`items[]` (requested / owned / toBuy per item), `warnings[]`. Plans are
+remembered for the last 20 `planId`s. While Universalis data is still loading
+the reply is `{ "state": "pending", "pending": [ids] }`: call again.
+
+**Estimate** — every plan reply carries an `estimate` object, and
+`EstimateTrip` returns only that plus `gilOnHand`, `gilAfter`, `canAfford`,
+`bagSlotsNeeded`, per-item `plannedGil`, `unplannable` and `warnings`:
+
+```json
+"estimate": {
+  "itemsGil": 41200, "taxGil": 2060, "totalGil": 43260, "highGil": 45100,
+  "stayHereGil": 61800, "savings": 18540, "staleShare": 0.38,
+  "stops": 2, "worldVisits": 3, "worldHops": 3, "crossRegionHops": 0,
+  "itemSearches": 6, "purchases": 14,
+  "missingItems": 0, "missingUnits": 0,
+  "durationSeconds": 540, "durationText": "about 9 min",
+  "returnRoute": "Teleport to Limsa Lominsa Lower Decks, then walk", "returnGil": 296
+}
+```
+
+`worldHops` counts every hop inside your region (another world in your DC or
+another DC: the game treats them alike); `crossRegionHops` the rest.
+`returnRoute` says how the trip would get back to where you are now (or why it
+can't start here) and `returnGil` what that costs. Example values are
+illustrative.
+
+An `EstimateTrip` result also gets a `planId`, so you can pass it straight to
+`SubmitTrip`. The time is a rough guide (fixed allowances per hop, board,
+search and purchase), not a promise.
+
+**SubmitTrip** — run a plan you have, all of it or one stop (`onlyLeg`,
+0-based), or send a full trip request to plan and start in one call:
+
+```json
+{ "planId": "3f9c2a…", "onlyLeg": 1 }
+```
+
+**Trip reply** (`SubmitTrip`, `GetTrip`):
+
+```json
+{
+  "tripId": "b41e…", "clientRequestId": "my-plugin-42",
+  "state": "running", "message": "Stop 2 of 3: Jenova",
+  "remainingSeconds": 310, "etaUtc": "2026-12-06T18:42:10Z",
+  "startedUtc": "2026-12-06T18:30:02Z", "finishedUtc": null,
+  "endLocation": "startLocation",
+  "startedAt": "Limsa Lominsa Lower Decks on Gilgamesh",
+  "returnNote": "",
+  "totalGilSpent": 18200, "plannedGil": 43260, "replans": 0,
+  "legs": [
+    { "world": "Gilgamesh", "datacenter": "Aether", "region": "North-America",
+      "state": "done", "message": "", "orderId": "…", "plannedGil": 18000,
+      "fromReplan": false, "items": [ … ] }
+  ],
+  "items": [
+    { "itemId": 5111, "itemName": "Iron Ore", "quality": "either",
+      "requested": 60, "owned": 0, "toBuy": 60, "bought": 40, "gilSpent": 3200,
+      "plannedGil": 4800, "status": "…", "missingReason": null }
+  ],
+  "missing": [],
+  "unplannable": [],
+  "log": [ "18:30:02  …" ]
+}
+```
+
+`state`: `queued` · `planning` · `running` · `paused` · `completed` ·
+`cancelled` · `failed`; legs: `pending` · `running` · `done` · `skipped` ·
+`failed`. `remainingSeconds` / `etaUtc` are the time left while it runs (null
+when unknown). `startedAt` is where the trip began and `returnNote` how the way
+back went. `missing[]` lists items still short (once the trip is over, or after
+a re-plan): `itemId`, `name`, `wanted`, `bought`, `reason`, `cheapestSeenPrice`,
+`cheapestSeenWorld`. A `completed` trip can still be short on items: check
+`missing`, or each item's `bought` against `toBuy`. `log` holds the last 40
+lines. Example values are illustrative.
+
+`PauseTrip`, `ResumeTrip` and `CancelTrip` take a tripId and return `true` when
+the request was taken. `TripCompleted` fires with the tripId when a trip
+reaches `completed`, `cancelled` or `failed`.
+
+Errors follow the order conventions: a `rejected` reply with a `message`
+(`Invalid request JSON: …`, `Request had no items.`, `Unknown preset …`,
+`Unknown endLocation …`, `Unknown ifCantReturn …`, `Unknown city …`, `Unknown
+region …`, `Unknown world … in excludeWorlds.`, `Unknown world … in pinWorld.`,
+`quantity and maxUnitPrice must be >= 0.`, `Could not resolve item …`, `Item …
+is not marketable.`, `No plan with id …`, `No trip with id …`). Trips run one at
+a time; further submits wait in a queue.
+
+## Self-test
+
+Settings → **Advanced** → **Show the Self-test tab** reveals an in-plugin test
+suite (release builds included). It covers every feature, not just trips:
+
+- **Offline** — list parsing, planner, region rules, overshoot rules, route
+  order, Teamcraft links, log files, the "can't equip" dialog rules. Safe
+  anywhere: **Run offline tests**.
+- **Online** — Universalis lookups (aggregated and per-listing), the price
+  service, trip planning on live data, the LootGoblin-shaped calls.
+- **In game** — game data, item lookup, inventory reads, every IPC gate, the
+  board checks, and (only with **Allow tests that move my character**) visits to
+  boards and another world.
+- **Spends gil** — only with **Allow tests that buy (small amounts)**. Each
+  buying test stops before going over **Gil limit for each buying test**
+  (default 5,000); the tab shows how many buying tests a run has and the most
+  it could spend.
+
+**Run all allowed** runs everything your switches allow. **Long tests** lets you
+leave out the slow ones (each shows its usual time and has its own **Run**
+button): visiting every market board, visiting another world and back, and the
+two-item trip. A turned-off test shows as skipped.
+
+**Buy gear your job can't wear** buys one cheap piece of gear your current job
+can't wear (a gladiator/paladin sword or a blacksmith tool), so the game shows
+its "You cannot currently equip this item" dialog and Emptor has to tick it.
+Its pre-check looks for one on your world (and, with moves allowed, your data
+centre). If only gear your job can wear is listed, it skips and names a job to
+switch to. **Check gear test** runs just the pre-check, and **Run all allowed**
+runs it first and shows a job-switch hint at the top of the tab. Its Universalis
+requests are small and spaced out.
+
+A typical run with buying on makes one or two purchases: the API buy picks
+gear your job can't wear when it can, and then the gear test has nothing left
+to buy. The two-item trip, when on, buys its own.
+
+The default sample items are cheap, high-volume materials (the six elemental
+shards, Copper Ore, Iron Ore, Maple Log, Cotton Boll) and can be edited.
+**Copy results** puts a text report on the clipboard for bug reports, and every
+run is written to the log file.
+
+## Logs
+
+Emptor writes its own log under
+`%AppData%\XIVLauncher\pluginConfigs\Emptor\logs\`, one gzip-compressed file
+per session, alongside the `captures\` folder. Logs and captures share a
+200 MB cap; the oldest files go first. Settings → **Log files** shows the space
+used and has **Open log folder** and **Export last 24 h as text** (a plain-text
+copy saved in the log folder, handy for bug reports).
 
 ## Prices
 
@@ -322,7 +632,7 @@ that scope.` `LookupPrices` never throws.
 
 ## Status
 
-Core buy loop works end to end on retail. Rough edges remain (multi-item /
-quantity > 1 paths, timing calibration). Behaviour is recorded to
-`%AppData%\XIVLauncher\pluginConfigs\Emptor\captures\` when "Capture" is enabled,
-for tuning the human emulation.
+Buying, shopping trips and the self-tests work end to end on retail. Rough edges
+remain (timing calibration, unusual places to start a trip from). Behaviour is
+recorded to `%AppData%\XIVLauncher\pluginConfigs\Emptor\captures\` when
+"Capture" is enabled, for tuning the human emulation.

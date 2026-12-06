@@ -21,9 +21,9 @@ public readonly record struct CandidateListing(
 public static class ListingReader
 {
     /// <summary>
-    /// Reads the live listing cache for the currently-open browse. Caller must
-    /// have already confirmed <c>InfoProxyItemSearch.SearchItemId == expectedItemId</c>
-    /// and <c>WaitingForListings == false</c>.
+    /// Reads the live listing cache for the currently-open browse. The cache still
+    /// holds rows from the previous search until every page has arrived: see
+    /// <see cref="ListingsGate"/>.
     /// </summary>
     public static unsafe List<CandidateListing> ReadRaw(uint expectedItemId)
     {

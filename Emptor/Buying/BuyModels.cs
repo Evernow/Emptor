@@ -57,6 +57,15 @@ public enum StopReason
 
     /// <summary>Lifestream travel to a Market Board was attempted but did not arrive.</summary>
     TravelFailed,
+
+    /// <summary>A unique item the character already holds one of; the game won't sell a second.</summary>
+    UniqueHeld,
+}
+
+/// <summary>The IPC contract version this build implements.</summary>
+public static class EmptorApi
+{
+    public const int Current = 6;
 }
 
 /// <summary>One line of a buy request (from the config window or the IPC API).</summary>
@@ -76,6 +85,12 @@ public sealed class BuyRequestItem
     public OvershootPolicy Overshoot { get; set; } = OvershootPolicy.Allow;
 
     public int OvershootLimitPercent { get; set; } = 25;
+
+    /// <summary>Trip legs only: the planner's dearest unit price for this item on this leg (0 = not planned).</summary>
+    public long PlannedUnitPrice { get; set; }
+
+    /// <summary>Trip legs only: age of the oldest Universalis listing planned here, in hours (null = not planned).</summary>
+    public double? ListingAgeHours { get; set; }
 }
 
 /// <summary>A whole buy order: several items plus optional overall budget.</summary>
@@ -92,6 +107,23 @@ public sealed class BuyRequest
     /// already in range (or an already-open board) and fails fast otherwise.
     /// </summary>
     public bool SkipTravel { get; set; }
+
+    /// <summary>
+    /// An Emptor.SubmitOrder order: the v0.2.14.0 world rule (home region's data
+    /// centres + Materia) and its texts. Trips and the config window leave it false
+    /// and may visit any region the game allows. Never read from JSON.
+    /// </summary>
+    public bool V5WorldRule { get; set; }
+
+    /// <summary>
+    /// Trips: with no <see cref="City"/>, go to the board that is cheapest to reach
+    /// from here instead of "/li mb", and take the free aethernet to a
+    /// world-change aetheryte before a world hop. Never read from JSON.
+    /// </summary>
+    public bool CheapestBoard { get; set; }
+
+    /// <summary>Trips: another world hop follows this order, so a board in a world-change city saves a teleport.</summary>
+    public bool MoreHopsAfter { get; set; }
 
     /// <summary>
     /// Restrict travel to this city's Market Board — a key or name from
@@ -118,6 +150,9 @@ public sealed class BuyRequest
 
     public List<BuyRequestItem> Items { get; set; } = new();
 }
+
+/// <summary>One listing a board showed.</summary>
+public sealed record SeenListing(ulong ListingId, long UnitPrice, int Quantity, bool Hq);
 
 /// <summary>One completed marketboard transaction.</summary>
 public sealed class PurchaseRecord
@@ -146,6 +181,13 @@ public sealed class BuyItemResult
 
     public bool ListingsExhausted { get; set; }
     public StopReason StoppedReason { get; set; } = StopReason.None;
+
+    /// <summary>
+    /// What the board showed for this item (after the quality filter) minus what was
+    /// bought. Null = not read; empty = the board had none. Trips use it to re-plan;
+    /// not part of any IPC reply.
+    /// </summary>
+    public List<SeenListing>? SeenListings { get; set; }
 
     /// <summary>
     /// Every listing seen for this item at read time, cheapest first (after the
@@ -184,6 +226,9 @@ public sealed class BuyOrder
     public bool FromUi { get; init; }
 
     public bool CancelRequested { get; set; }
+
+    /// <summary>Why the cheapest-board chooser picked the board it went to (null = it didn't choose).</summary>
+    public string? BoardNote { get; set; }
 
     public bool IsTerminal => State is OrderState.Completed or OrderState.Cancelled
         or OrderState.Rejected or OrderState.Failed;

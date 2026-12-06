@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Threading.Tasks;
 
 namespace Emptor.GameData;
 
@@ -43,5 +45,91 @@ public static class Navigation
     {
         try { Plugin.PluginInterface.GetIpcSubscriber<object>("vnavmesh.Path.Stop").InvokeAction(); }
         catch { /* ignore */ }
+    }
+
+    /// <summary>Start a ground path query. Null when the IPC isn't there.</summary>
+    public static Task<List<Vector3>>? Pathfind(Vector3 from, Vector3 to)
+    {
+        try
+        {
+            return Plugin.PluginInterface
+                .GetIpcSubscriber<Vector3, Vector3, bool, Task<List<Vector3>>>("vnavmesh.Nav.Pathfind")
+                .InvokeFunc(from, to, false);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[Emptor] vnavmesh Pathfind IPC failed.");
+            return null;
+        }
+    }
+
+    /// <summary>Closest point on the navmesh within the given box, or null.</summary>
+    public static Vector3? NearestPoint(Vector3 p, float halfExtentXZ, float halfExtentY)
+    {
+        try
+        {
+            return Plugin.PluginInterface
+                .GetIpcSubscriber<Vector3, float, float, Vector3?>("vnavmesh.Query.Mesh.NearestPoint")
+                .InvokeFunc(p, halfExtentXZ, halfExtentY);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Whether a polygon lies directly above or below <paramref name="p"/> (no
+    /// sideways search) within plus or minus <paramref name="halfExtentY"/>. Null if the IPC isn't there.
+    /// </summary>
+    public static bool? IsPointOnMesh(Vector3 p, float halfExtentY)
+    {
+        try
+        {
+            return Plugin.PluginInterface
+                .GetIpcSubscriber<Vector3, float, bool, bool>("vnavmesh.Query.Mesh.IsPointOnMesh")
+                .InvokeFunc(p, halfExtentY, true);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Follow exactly these waypoints.</summary>
+    public static bool MoveAlong(List<Vector3> waypoints)
+    {
+        try
+        {
+            Plugin.PluginInterface.GetIpcSubscriber<List<Vector3>, bool, object>("vnavmesh.Path.MoveTo").InvokeAction(waypoints, false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[Emptor] vnavmesh Path.MoveTo IPC failed.");
+            return false;
+        }
+    }
+
+    /// <summary>Waypoints the follower still has to reach (-1 if unknown).</summary>
+    public static int NumWaypoints()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<int>("vnavmesh.Path.NumWaypoints").InvokeFunc(); }
+        catch { return -1; }
+    }
+
+    /// <summary>
+    /// Rebuild this zone's navmesh from what is loaded right now, ignoring and
+    /// replacing vnavmesh's saved copy (which can be from another housing ward,
+    /// or out of date). Watch <see cref="IsReady"/> for the end.
+    /// </summary>
+    public static bool Rebuild()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<bool>("vnavmesh.Nav.Rebuild").InvokeFunc(); }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[Emptor] vnavmesh Rebuild IPC failed.");
+            return false;
+        }
+    }
+
+    public static float BuildProgress()
+    {
+        try { return Plugin.PluginInterface.GetIpcSubscriber<float>("vnavmesh.Nav.BuildProgress").InvokeFunc(); }
+        catch { return -1f; }
     }
 }

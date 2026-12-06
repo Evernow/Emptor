@@ -15,6 +15,20 @@ public static class ItemResolver
         return sheet.TryGetRow(itemId, out var row) && row.ItemSearchCategory.RowId != 0;
     }
 
+    /// <summary>A unique item: a character can hold only one (its stack size is 1).</summary>
+    public static bool IsUnique(uint itemId)
+    {
+        var sheet = Plugin.DataManager.GetExcelSheet<Item>();
+        return sheet.TryGetRow(itemId, out var row) && row.IsUnique;
+    }
+
+    /// <summary>Every unique item that can be sold on the market board.</summary>
+    public static List<uint> UniqueMarketable()
+        => Plugin.DataManager.GetExcelSheet<Item>()
+            .Where(r => r.IsUnique && !r.IsUntradable && r.ItemSearchCategory.RowId != 0)
+            .Select(r => r.RowId)
+            .ToList();
+
     public static string GetName(uint itemId)
     {
         var sheet = Plugin.DataManager.GetExcelSheet<Item>();

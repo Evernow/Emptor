@@ -164,7 +164,14 @@ public static unsafe class MarketBoardUi
         return null;
     }
 
-    public readonly record struct YesNoState(bool Visible, string PromptText);
+    public readonly record struct YesNoState(bool Visible, string PromptText)
+    {
+        /// <summary>The dialog shows its confirm checkbox (e.g. "Purchase despite being unable to equip.").</summary>
+        public bool CheckBoxShown { get; init; }
+        public bool CheckBoxChecked { get; init; }
+        public string CheckBoxText { get; init; } = string.Empty;
+        public bool YesEnabled { get; init; }
+    }
 
     public static YesNoState GetYesNoState()
     {
@@ -176,7 +183,114 @@ public static unsafe class MarketBoardUi
             .Replace("\n", " ", StringComparison.Ordinal)
             .Replace("\r", " ", StringComparison.Ordinal)
             .Trim();
-        return new YesNoState(true, text);
+        var cb = addon->ConfirmCheckBox;
+        // The plain purchase prompt keeps a hidden checkbox whose own node still says visible: check its parent too.
+        var shown = cb != null && cb->AtkResNode != null && cb->AtkResNode->IsVisible()
+                    && cb->OwnerNode != null && cb->OwnerNode->AtkResNode.IsVisible();
+        var cbText = shown && cb->ButtonTextNode != null ? cb->ButtonTextNode->NodeText.ExtractText().Trim() : string.Empty;
+        return new YesNoState(true, text)
+        {
+            CheckBoxShown = shown,
+            CheckBoxChecked = shown && cb->IsChecked,
+            CheckBoxText = cbText,
+            YesEnabled = addon->YesButton != null && addon->YesButton->IsEnabled,
+        };
+    }
+
+    /// <summary>
+    /// The Yes/No dialog's facts for the log: checkbox node, visibility, checked, OK enabled, and every
+    /// visible text node ("id:text"). Empty when there's no dialog.
+    /// </summary>
+    public static string DescribeYesNo()
+    {
+        var addon = Plugin.GameGui.GetAddonByName<AddonSelectYesno>(SelectYesnoAddon, 1);
+        if (addon == null || !addon->AtkUnitBase.IsVisible)
+            return string.Empty;
+        var cb = addon->ConfirmCheckBox;
+        var sb = new System.Text.StringBuilder();
+        if (cb == null)
+            sb.Append("checkbox none");
+        else
+            sb.Append($"checkbox node {(cb->OwnerNode != null ? cb->OwnerNode->AtkResNode.NodeId : 0)} "
+                      + $"visible={(cb->AtkResNode != null && cb->AtkResNode->IsVisible())} "
+                      + $"parent visible={(cb->OwnerNode != null && cb->OwnerNode->AtkResNode.IsVisible())} "
+                      + $"enabled={cb->IsEnabled} checked={cb->IsChecked}");
+        if (cb != null && cb->OwnerNode != null)
+        {
+            sb.Append("; checkbox events:");
+            var n = 0;
+            for (var e = cb->OwnerNode->AtkResNode.AtkEventManager.Event; e != null && n < 16; e = e->NextEvent, n++)
+                sb.Append($" {e->State.EventType}/{e->Param}");
+        }
+        sb.Append($"; OK enabled={(addon->YesButton != null && addon->YesButton->IsEnabled)}; texts:");
+        var uld = addon->AtkUnitBase.UldManager;
+        for (var i = 0; i < uld.NodeListCount; i++)
+        {
+            var node = uld.NodeList[i];
+            if (node == null || node->Type != NodeType.Text || !node->IsVisible())
+                continue;
+            var t = ((AtkTextNode*)node)->NodeText.ExtractText().Replace("\n", " ", StringComparison.Ordinal).Trim();
+            if (t.Length > 0)
+                sb.Append($" [{node->NodeId}] \"{t}\"");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Closes the Yes/No dialog outright (when Cancel didn't take).</summary>
+    public static void CloseYesNo()
+    {
+        var addon = Plugin.GameGui.GetAddonByName<AtkUnitBase>(SelectYesnoAddon, 1);
+        if (addon != null && addon->IsVisible)
+            addon->Close(false);
+    }
+
+    /// <summary>
+    /// Ticks the Yes/No dialog's confirm checkbox through its own registered event (the way a click does),
+    /// then marks it checked. False when there's no enabled, visible checkbox. Never unticks.
+    /// </summary>
+    public static bool TickConfirmCheckBox()
+    {
+        var addon = Plugin.GameGui.GetAddonByName<AddonSelectYesno>(SelectYesnoAddon, 1);
+        if (addon == null || !addon->AtkUnitBase.IsReady || !addon->AtkUnitBase.IsVisible)
+            return false;
+        var cb = addon->ConfirmCheckBox;
+        if (cb == null || cb->AtkResNode == null || !cb->AtkResNode->IsVisible() || !cb->IsEnabled
+            || cb->OwnerNode == null || !cb->OwnerNode->AtkResNode.IsVisible())
+            return false;
+        if (cb->IsChecked)
+            return true;
+        // A real click ticks the box, then the dialog hears the box's ButtonClick event and enables OK. The node
+        // registers several events; ECommons' helper sends the first, which can be a hover event: find the click.
+        AtkEvent* click = null;
+        var n = 0;
+        for (var e = cb->OwnerNode->AtkResNode.AtkEventManager.Event; e != null && n < 16; e = e->NextEvent, n++)
+        {
+            if (e->State.EventType == AtkEventType.ButtonClick)
+            {
+                click = e;
+                break;
+            }
+        }
+        if (click == null)
+            return false;
+        cb->SetChecked(true);
+        var data = new AtkEventData();
+        addon->AtkUnitBase.ReceiveEvent(AtkEventType.ButtonClick, (int)click->Param, click, &data);
+        return true;
+    }
+
+    /// <summary>
+    /// Presses OK on the "can't equip" dialog when its box is ticked but OK stayed greyed: enables OK, then clicks
+    /// it (ECommons' SelectYesno with RespectDisabledButtons off). The box is only a client-side confirmation.
+    /// </summary>
+    public static bool ForceYesWithBoxTicked()
+    {
+        var addon = Plugin.GameGui.GetAddonByName<AddonSelectYesno>(SelectYesnoAddon, 1);
+        if (addon == null || !addon->AtkUnitBase.IsReady || !addon->AtkUnitBase.IsVisible
+            || addon->ConfirmCheckBox == null || !addon->ConfirmCheckBox->IsChecked)
+            return false;
+        new ECommons.UIHelpers.AddonMasterImplementations.AddonMaster.SelectYesno((nint)addon) { RespectDisabledButtons = false }.Yes();
+        return true;
     }
 
     public static void AnswerYesNo(bool yes)

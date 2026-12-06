@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using Dalamud.Game.Command;
 using Dalamud.IoC;
 using Dalamud.Plugin;
@@ -9,6 +10,7 @@ using Emptor.Buying;
 using Emptor.Capture;
 using Emptor.Gui;
 using Emptor.Ipc;
+using Emptor.Logging;
 
 namespace Emptor;
 
@@ -28,6 +30,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IAddonLifecycle AddonLifecycle { get; private set; } = null!;
     [PluginService] internal static IObjectTable ObjectTable { get; private set; } = null!;
     [PluginService] internal static ITargetManager TargetManager { get; private set; } = null!;
+    [PluginService] internal static IAetheryteList AetheryteList { get; private set; } = null!;
 
     internal static Plugin Instance { get; private set; } = null!;
 
@@ -38,10 +41,31 @@ public sealed class Plugin : IDalamudPlugin
     internal OrderQueue Orders { get; }
     internal BehaviorRecorder Recorder { get; }
     internal Pricing.PriceService Prices { get; }
+    internal Pricing.ListingService Listings { get; }
+    internal TripPlanningService TripPlanner { get; }
+    internal TripRunner Trips { get; }
+    internal Testing.SelfTestRunner SelfTests { get; } = new()
+    {
+        LogSink = (level, line) =>
+        {
+            switch (level)
+            {
+                case Logging.LogLevel.Diag: Logging.EmptorLog.Diag(line); break;
+                case Logging.LogLevel.Warn: Logging.EmptorLog.Warn(line); break;
+                default: Logging.EmptorLog.Info(line); break;
+            }
+        },
+    };
 
     private readonly EmptorIpc ipc;
     private readonly WindowSystem windowSystem = new("Emptor");
     private readonly ConfigWindow configWindow;
+
+    /// <summary>Local build time from the BuildTime assembly metadata (set by the project file).</summary>
+    public static string BuildTime { get; } = typeof(Plugin).Assembly
+        .GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
+        .OfType<System.Reflection.AssemblyMetadataAttribute>()
+        .FirstOrDefault(a => a.Key == "BuildTime")?.Value ?? "unknown";
 
     public Plugin()
     {
@@ -49,20 +73,33 @@ public sealed class Plugin : IDalamudPlugin
         ECommonsMain.Init(PluginInterface, this);
 
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        EmptorLog.Start(PluginInterface.GetPluginConfigDirectory());
+        EmptorLog.Info($"Emptor {GetType().Assembly.GetName().Version} (built {BuildTime}) loaded.");
+        var repaired = Configuration.Normalize();
+        if (repaired.Count > 0)
+        {
+            EmptorLog.Info("Settings repaired: " + string.Join("; ", repaired) + ".");
+            Configuration.Save();
+        }
 
         Recorder = new BehaviorRecorder();
         Runner = new MarketBuyRunner(Recorder);
         Orders = new OrderQueue(Runner);
         Prices = new Pricing.PriceService();
-        ipc = new EmptorIpc(Orders, Runner, Prices);
+        Listings = new Pricing.ListingService();
+        TripPlanner = new TripPlanningService(Listings);
+        Trips = new TripRunner(Orders, TripPlanner, Listings);
+        ipc = new EmptorIpc(Orders, Runner, Prices, TripPlanner, Trips);
 
         configWindow = new ConfigWindow(this);
-        Runner.Log = configWindow.AppendLog;
+        Runner.Log = line => { EmptorLog.Info(line); configWindow.AppendLog(line); };
+        Runner.LogWindow = configWindow.AppendLog;
+        Trips.Log = configWindow.AppendLog; // trip lines reach the log file through Trip.Note
         windowSystem.AddWindow(configWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open the Emptor window. \"/emptor pos\" prints your position + the nearest Market Board.",
+            HelpMessage = "Open the Emptor window. \"/emptor trip\" opens the shopping-trip tab. \"/emptor pos\" prints your position + the nearest Market Board.",
         });
 
         PluginInterface.UiBuilder.Draw += windowSystem.Draw;
@@ -80,6 +117,12 @@ public sealed class Plugin : IDalamudPlugin
             GameData.MarketBoardLocator.EchoHere();
             return;
         }
+        if (a.Equals("trip", StringComparison.OrdinalIgnoreCase))
+        {
+            configWindow.IsOpen = true;
+            configWindow.SelectTripTab();
+            return;
+        }
         OpenMainUi();
     }
 
@@ -93,13 +136,18 @@ public sealed class Plugin : IDalamudPlugin
         windowSystem.RemoveAllWindows();
         CommandManager.RemoveHandler(CommandName);
 
+        SelfTests.Cancel();
         ipc.Dispose();
+        Trips.Dispose();
         Orders.Dispose();
         Runner.Dispose();
         Recorder.Dispose();
         Prices.Dispose();
+        Listings.Dispose();
         configWindow.Dispose();
 
         ECommonsMain.Dispose();
+        EmptorLog.Info("Emptor unloading.");
+        EmptorLog.Stop();
     }
 }

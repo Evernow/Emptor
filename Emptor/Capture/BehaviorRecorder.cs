@@ -127,13 +127,19 @@ public sealed class BehaviorRecorder : IDisposable
         {
             var dir = Path.Combine(Plugin.PluginInterface.GetPluginConfigDirectory(), "captures");
             Directory.CreateDirectory(dir);
-            var path = Path.Combine(dir, $"session-{finished.StartedUtc:yyyyMMdd-HHmmss}-{finished.Mode}.json");
-            File.WriteAllText(path, JsonSerializer.Serialize(finished, new JsonSerializerOptions
+            var path = Path.Combine(dir, $"session-{finished.StartedUtc:yyyyMMdd-HHmmss}-{finished.Mode}.json.gz");
+            var json = JsonSerializer.SerializeToUtf8Bytes(finished, new JsonSerializerOptions
             {
                 WriteIndented = true,
-            }));
+            });
+            // Compressing a long capture takes a while: not on the game thread.
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try { Emptor.Logging.LogFiles.WriteGzipAtomic(path, json); }
+                catch (Exception ex) { Plugin.Log.Error(ex, "[Emptor] Failed to save capture."); }
+            });
             LastSavedPath = path;
-            return $"Saved {finished.Events.Count} events to {path}";
+            return $"Saving {finished.Events.Count} events to captures\\{Path.GetFileName(path)}";
         }
         catch (Exception ex)
         {
