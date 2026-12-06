@@ -69,13 +69,16 @@ public static class StartAnchors
     }
 
     /// <summary>1-based plot whose entrance (Lifestream's housing data) is nearest on the flat; 0 when Lifestream has none.</summary>
-    private static int NearestPlot(uint territory, System.Numerics.Vector3 at)
+    private static int NearestPlot(uint territory, System.Numerics.Vector3 at) => NearestPlot(at, i => Lifestream.PlotEntrance(territory, i));
+
+    /// <summary>The same, over any entrance lookup (0-based plot index -> entrance).</summary>
+    public static int NearestPlot(System.Numerics.Vector3 at, Func<int, System.Numerics.Vector3?> entrance)
     {
         var best = 0;
         var bestDist = float.MaxValue;
         for (var i = 0; i < 60; i++)
         {
-            if (Lifestream.PlotEntrance(territory, i) is not { } e)
+            if (entrance(i) is not { } e)
                 continue;
             var d = ReturnPlanner.Flat(at, e);
             if (d < bestDist)

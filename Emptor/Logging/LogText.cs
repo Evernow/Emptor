@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 
 namespace Emptor.Logging;
@@ -10,7 +11,11 @@ public static class LogText
     {
         if (string.IsNullOrWhiteSpace(message))
             return Capital(Readable(state)) + ".";
-        return Squash(state) == Squash(message) ? message : $"{Capital(Readable(state))} - {message}";
+        // A reason that already starts by saying the state ("No listings for this item.") stands alone.
+        var said = Squash(message);
+        return said.StartsWith(Squash(state), StringComparison.Ordinal) || said.StartsWith(Squash(Readable(state)), StringComparison.Ordinal)
+            ? message
+            : $"{Capital(Readable(state))} - {message}";
     }
 
     /// <summary>

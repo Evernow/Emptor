@@ -108,7 +108,7 @@ public sealed class BoardWalker
             case Step.FindSpot:
             {
                 if (Navigation.NearestPoint(board, SpotSearchXZ, spotSearchY) is not { } p
-                    || Horizontal(p, board) > reach - 0.3f)
+                    || SpotOutOfReach(p, board, reach))
                     return Unreachable($"vnavmesh's map has no standing spot within reach of {what}");
                 spot = p;
                 Go(Step.Pathfind);
@@ -158,7 +158,7 @@ public sealed class BoardWalker
                 var remaining = left >= 0 && path is not null ? WalkMath.Remaining(pos, path, left) : distToBoard;
                 var stalled = progress.Update(remaining, DateTime.UtcNow);
                 var ended = since > TimeSpan.FromSeconds(1) && left == 0;
-                var flat = Horizontal(pos, board);
+                var flat = ArrivalDistance(pos, board);
                 var end = EndOfWalk(ended, stalled, remaining, flat, reach);
                 if (end == WalkEnd.Walking)
                     return Status.Working;
@@ -260,6 +260,12 @@ public sealed class BoardWalker
             return flatToTarget <= reach ? WalkEnd.Arrived : WalkEnd.SpotOutOfReach;
         return WalkEnd.Stuck;
     }
+
+    /// <summary>Spot selection: a standing spot farther than this on the flat is out of reach.</summary>
+    public static bool SpotOutOfReach(Vector3 spot, Vector3 target, float reach) => Horizontal(spot, target) > reach - 0.3f;
+
+    /// <summary>What the end of a walk is judged by: the flat distance, as the spot was chosen.</summary>
+    public static float ArrivalDistance(Vector3 pos, Vector3 target) => Horizontal(pos, target);
 
     /// <summary>Straight-line distance to the target, not what was left of the path.</summary>
     public static string StuckText(float distance, string what) => $"got stuck {distance:0}y from {what}";

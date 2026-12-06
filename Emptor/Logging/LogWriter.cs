@@ -255,9 +255,12 @@ public sealed class LogWriter : IDisposable
         var need = Encoding.UTF8.GetMaxByteCount(text.Length);
         if (bytes.Length < need)
             bytes = new byte[Math.Max(need, bytes.Length * 2)];
+        // One encoder across chunks: a surrogate pair split between two chunks stays one character.
+        var enc = Encoding.UTF8.GetEncoder();
         var n = 0;
         foreach (var chunk in text.GetChunks())
-            n += Encoding.UTF8.GetBytes(chunk.Span, bytes.AsSpan(n));
+            n += enc.GetBytes(chunk.Span, bytes.AsSpan(n), flush: false);
+        n += enc.GetBytes(ReadOnlySpan<char>.Empty, bytes.AsSpan(n), flush: true);
         text.Clear();
         oldestPendingTicks = 0;
 

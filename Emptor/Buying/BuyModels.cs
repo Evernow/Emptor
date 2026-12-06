@@ -213,7 +213,11 @@ public sealed class BuyOrder
     public string OrderId { get; } = Guid.NewGuid().ToString("N");
     public string? ClientRequestId { get; set; }
     public OrderState State { get; set; } = OrderState.Queued;
+    /// <summary>The IPC reply text, frozen as in v0.2.14.0 (it can carry a raw game-condition name).</summary>
     public string Message { get; set; } = string.Empty;
+
+    /// <summary><see cref="Message"/> in words, for chat, the log and trips.</summary>
+    public string Shown { get; set; } = string.Empty;
     public DateTime? StartedUtc { get; set; }
     public DateTime? FinishedUtc { get; set; }
     public long TotalGilSpent { get; set; }

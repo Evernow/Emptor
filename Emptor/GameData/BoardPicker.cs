@@ -70,14 +70,7 @@ public static class BoardPicker
             var choice = BoardChooser.Choose(options, GameState.TerritoryId, false, GatewayGil(prices), timings);
             if (choice is null)
                 return new StartBoard();
-            var o = choice.Option;
-            var here = GameState.TerritoryId == o.AetheryteTerritory || GameState.TerritoryId == o.BoardTerritory;
-            return new StartBoard
-            {
-                Teleport = !here,
-                Aethernet = o.NeedsAethernet && GameState.TerritoryId != o.BoardTerritory,
-                Gateway = BoardChooser.Gateways.Contains(o.AetheryteId),
-            };
+            return BoardChooser.StartBoardFor(choice.Option, GameState.TerritoryId);
         }
         catch (Exception ex)
         {

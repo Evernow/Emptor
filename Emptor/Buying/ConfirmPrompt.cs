@@ -71,5 +71,8 @@ public static class ConfirmPrompt
                || (sheetCheckBox.Length > 0 && checkBoxShown && Normalize(checkBoxText) == Normalize(sheetCheckBox));
     }
 
+    /// <summary>The checkbox shows only when its node and its parent are both visible.</summary>
+    public static bool CheckBoxShown(bool nodeVisible, bool parentVisible) => nodeVisible && parentVisible;
+
     public static string Normalize(string s) => string.Join(' ', s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 }

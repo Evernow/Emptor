@@ -53,9 +53,12 @@ public sealed class UniversalisClient : IDisposable
     private readonly HappyEyeballsCallback happyEyeballs = new();
     private readonly HttpClient http;
 
+    /// <summary>Test seam: builds the message handler instead of the real one when set.</summary>
+    internal static Func<HttpMessageHandler>? HandlerFactory = null;
+
     public UniversalisClient()
     {
-        http = new HttpClient(new SocketsHttpHandler
+        http = new HttpClient(HandlerFactory?.Invoke() ?? new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
             ConnectCallback = happyEyeballs.ConnectCallback,

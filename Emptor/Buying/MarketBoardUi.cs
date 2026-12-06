@@ -185,8 +185,9 @@ public static unsafe class MarketBoardUi
             .Trim();
         var cb = addon->ConfirmCheckBox;
         // The plain purchase prompt keeps a hidden checkbox whose own node still says visible: check its parent too.
-        var shown = cb != null && cb->AtkResNode != null && cb->AtkResNode->IsVisible()
-                    && cb->OwnerNode != null && cb->OwnerNode->AtkResNode.IsVisible();
+        var shown = cb != null && ConfirmPrompt.CheckBoxShown(
+            cb->AtkResNode != null && cb->AtkResNode->IsVisible(),
+            cb->OwnerNode != null && cb->OwnerNode->AtkResNode.IsVisible());
         var cbText = shown && cb->ButtonTextNode != null ? cb->ButtonTextNode->NodeText.ExtractText().Trim() : string.Empty;
         return new YesNoState(true, text)
         {

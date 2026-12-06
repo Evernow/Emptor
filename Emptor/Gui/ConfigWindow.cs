@@ -326,7 +326,7 @@ public sealed partial class ConfigWindow : Window, IDisposable
         }
 
         if (rec.LastSavedPath is { } path)
-            ImGui.TextDisabled($"Last: {path}");
+            ImGui.TextDisabled($"Last: {System.IO.Path.GetFileName(path)}");
 
         if (rec.LastSummary is { } s)
         {
