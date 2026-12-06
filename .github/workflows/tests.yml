@@ -1,0 +1,60 @@
+name: Offline tests
+
+# Every push and PR: release and stg. Daily and on demand: every released Dalamud track (release, stg, a current rc).
+# A failed scheduled run emails whoever last changed the cron line below.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 11 * * *'
+
+# Next-API tracks (apiNN) are skipped on purpose until Dalamud releases that API; it is then checked
+# automatically through stg and release. See .github/scripts/dalamud_tracks.py.
+
+jobs:
+  tracks:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python .github/scripts/dalamud_tracks.py ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 'main' || 'all' }}
+
+  test:
+    needs: tracks
+    name: Offline tests (Dalamud ${{ matrix.track }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tracks.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: ./.github/actions/dalamud
+        with:
+          track: ${{ matrix.track }}
+          version: ${{ matrix.version }}
+          url: ${{ matrix.url }}
+
+      - name: Build (Dalamud ${{ matrix.track }})
+        run: dotnet build Emptor.Tests/Emptor.Tests.csproj -c Release --nologo
+
+      - name: Run offline tests (Dalamud ${{ matrix.track }})
+        run: dotnet run --project Emptor.Tests/Emptor.Tests.csproj -c Release --no-build -- --junit results/offline-${{ matrix.track }}.xml
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-tests-${{ matrix.track }}
+          path: results/
+          if-no-files-found: ignore

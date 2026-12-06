@@ -293,7 +293,7 @@ public sealed class MarketBuyRunner : IDisposable
         order = newOrder;
         order.State = OrderState.Running;
         order.StartedUtc = DateTime.UtcNow;
-        order.Message = "Running.";
+        order.Message = order.Shown = "Running.";
         order.Items.Clear();
         itemIndex = -1;
         boughtListingIds.Clear();
@@ -672,12 +672,13 @@ public sealed class MarketBuyRunner : IDisposable
                 {
                     Lifestream.Abort();
                     var why = GameState.GetTeleportBlock() ?? "the teleport didn't start";
-                    if (!inTransit && TravelRetryOrGiveUp(why))
+                    if (!inTransit && TravelRetryOrGiveUp(LogText.Readable(why)))
                     {
                         Goto(Phase.WorldTravel);
                         return;
                     }
-                    FailOrder($"World travel failed ({why}).");
+                    // The IPC reply keeps the raw condition name (frozen contract); chat and trips get words.
+                    FailOrder($"World travel failed ({LogText.Readable(why)}).", reply: $"World travel failed ({why}).");
                     return;
                 }
                 return;
@@ -739,7 +740,7 @@ public sealed class MarketBuyRunner : IDisposable
                 if (DateTime.UtcNow - worldTravelLastSignalUtc > (rhTransit ? WorldTravelQuiet : TravelAttemptQuiet))
                 {
                     Lifestream.Abort();
-                    if (!rhTransit && TravelRetryOrGiveUp(GameState.GetTeleportBlock() ?? "the teleport didn't start"))
+                    if (!rhTransit && TravelRetryOrGiveUp(LogText.Readable(GameState.GetTeleportBlock() ?? "the teleport didn't start")))
                     {
                         Goto(Phase.ReturnHome);
                         return;
@@ -1052,7 +1053,7 @@ public sealed class MarketBuyRunner : IDisposable
                 {
                     if (lifestreamTravelActive) Lifestream.Abort();
                     lifestreamTravelActive = false;
-                    var why = GameState.GetTeleportBlock() ?? "the teleport didn't start";
+                    var why = LogText.Readable(GameState.GetTeleportBlock() ?? "the teleport didn't start");
                     Diag($"TravelWait: no travel signal for {TravelAttemptQuiet.TotalSeconds:0}s ({why}). {Snap()}");
                     if (TravelRetryOrGiveUp(why))
                     {
@@ -1609,7 +1610,7 @@ public sealed class MarketBuyRunner : IDisposable
 
                         // Only take the long "between purchases" pause if there is
                         // actually another listing to buy — otherwise finish promptly.
-                        var moreToBuy = boughtQty < item!.Quantity && PickListing() is not null;
+                        var moreToBuy = MoreToBuy(acceptable, boughtListingIds, item!, boughtQty);
                         ThinkThen(
                             moreToBuy
                                 ? HumanTiming.AfterPurchaseSettle() + HumanTiming.BetweenPurchases()
@@ -1841,7 +1842,7 @@ public sealed class MarketBuyRunner : IDisposable
         if (!travelBlockNoticeShown)
         {
             travelBlockNoticeShown = true;
-            Plugin.ChatGui.Print($"[Emptor] Can't teleport while {block} — waiting…");
+            Plugin.ChatGui.Print($"[Emptor] Can't teleport while {LogText.Readable(block)} — waiting…");
             Log?.Invoke($"Travel waits: {LogText.Readable(block)}.");
         }
         return false;
@@ -1878,9 +1879,16 @@ public sealed class MarketBuyRunner : IDisposable
         Goto(Phase.Think);
     }
 
-    private CandidateListing? PickListing()
+    private CandidateListing? PickListing() => PickFrom(acceptable, boughtListingIds, item!, boughtQty);
+
+    /// <summary>After a purchase: another listing will be bought for this item (the quantity isn't met and one fits).</summary>
+    public static bool MoreToBuy(IEnumerable<CandidateListing> acceptable, IReadOnlySet<ulong> boughtIds, BuyRequestItem item, int boughtQty)
+        => boughtQty < item.Quantity && PickFrom(acceptable, boughtIds, item, boughtQty) is not null;
+
+    /// <summary>The next listing to buy: cheapest first, honouring the overshoot policy.</summary>
+    public static CandidateListing? PickFrom(IEnumerable<CandidateListing> acceptable, IReadOnlySet<ulong> boughtListingIds, BuyRequestItem item, int boughtQty)
     {
-        var remaining = item!.Quantity - boughtQty;
+        var remaining = item.Quantity - boughtQty;
         foreach (var l in acceptable.OrderBy(x => x.UnitPrice).ThenBy(x => x.Quantity))
         {
             if (boughtListingIds.Contains(l.ListingId))
@@ -1940,7 +1948,7 @@ public sealed class MarketBuyRunner : IDisposable
             purchaseRetried = true;
             retypeCount = 0;
             Plugin.Log.Information($"[Emptor] Retrying \"{result.ItemName}\" once after {reason}.");
-            Log?.Invoke($"{result.ItemName}: retrying after {reason}.");
+            Log?.Invoke($"{result.ItemName}: retrying after {LogText.Readable(reason.ToString())}.");
             MarketBoardUi.DismissDialogs();
             MarketBoardUi.HideBoard();
             ThinkThen(HumanTiming.AfterFailedPurchase(), Phase.ItemBegin, "retry-purchase");
@@ -1961,11 +1969,13 @@ public sealed class MarketBuyRunner : IDisposable
             Goto(Phase.ItemNext);
     }
 
-    private void FinishOrder(OrderState state, string message)
+    /// <param name="reply">The IPC reply text when it must differ from <paramref name="message"/> (frozen v0.2.14.0 wording).</param>
+    private void FinishOrder(OrderState state, string message, string? reply = null)
     {
         ResetStepTimers();
         order!.State = state;
-        order.Message = message;
+        order.Message = reply ?? message;
+        order.Shown = message;
         order.FinishedUtc = DateTime.UtcNow;
         Cleanup();
         var done = order;
@@ -1990,7 +2000,7 @@ public sealed class MarketBuyRunner : IDisposable
         OrderFinished?.Invoke(done);
     }
 
-    private void FailOrder(string message) => FinishOrder(OrderState.Failed, message);
+    private void FailOrder(string message, string? reply = null) => FinishOrder(OrderState.Failed, message, reply);
 
     private void Cleanup()
     {

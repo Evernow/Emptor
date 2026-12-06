@@ -72,12 +72,25 @@ public static class BoardChooser
         return best;
     }
 
+    /// <summary>How the estimate reaches a chosen board from <paramref name="currentTerritory"/>.</summary>
+    public static StartBoard StartBoardFor(BoardOption o, uint currentTerritory)
+    {
+        var here = currentTerritory == o.AetheryteTerritory || currentTerritory == o.BoardTerritory;
+        return new StartBoard
+        {
+            Teleport = !here,
+            Aethernet = o.NeedsAethernet && currentTerritory != o.BoardTerritory,
+            Gateway = Gateways.Contains(o.AetheryteId),
+        };
+    }
+
     private static string Reason(BoardOption o, bool here, long gil, long gate)
     {
         var how = here ? "free from here" : $"{gil:N0} gil teleport";
+        var board = o.Display.StartsWith("The ", StringComparison.Ordinal) ? o.Display : $"the {o.Display}";
         return gate > 0
-            ? $"Using the {o.Display} board: {how}, then {gate:N0} gil to a world-change city"
-            : $"Using the {o.Display} board: {how}";
+            ? $"Using {board} board: {how}, then {gate:N0} gil to a world-change city"
+            : $"Using {board} board: {how}";
     }
 
     /// <summary>

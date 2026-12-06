@@ -30,11 +30,12 @@ public static class TimingLearner
 
     public static void Add(Dictionary<string, List<double>> store, string phase, double seconds)
     {
+        seconds = Math.Round(seconds, 2);
         if (!Valid(seconds))
             return;
         if (!store.TryGetValue(phase, out var list))
             store[phase] = list = new List<double>();
-        list.Add(Math.Round(seconds, 2));
+        list.Add(seconds);
         if (list.Count > Keep)
             list.RemoveRange(0, list.Count - Keep);
     }

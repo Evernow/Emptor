@@ -106,6 +106,9 @@ public static class TripPlanner
             cands.Sort((a, b) =>
             {
                 var c = a.EffUnit.CompareTo(b.EffUnit);
+                // Past the penalty cap equal prices tie: the fresher listing is likelier to still be there.
+                if (c == 0)
+                    c = a.AgeHours.CompareTo(b.AgeHours);
                 return c != 0 ? c : a.Listing.Quantity.CompareTo(b.Listing.Quantity);
             });
             // Failing to buy a unit "costs" well above any real price, so the
@@ -372,7 +375,7 @@ public static class TripPlanner
     public static bool OvershootAllows(PlanItem item, int stackQty, int remaining) => item.Overshoot switch
     {
         PlanOvershoot.Skip => stackQty <= remaining,
-        PlanOvershoot.Limit => stackQty <= remaining + (int)Math.Ceiling(item.Quantity * (item.OvershootLimitPercent / 100.0)),
+        PlanOvershoot.Limit => Emptor.Buying.OvershootRules.LimitAllows(stackQty, remaining, item.Quantity, item.OvershootLimitPercent),
         _ => true,
     };
 

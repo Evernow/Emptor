@@ -60,7 +60,7 @@ public static class GameState
         foreach (var flag in BlockingConditions)
         {
             if (Plugin.Condition[flag])
-                return $"Cannot use the marketboard while {flag}.";
+                return $"Cannot use the marketboard while {Emptor.Logging.LogText.Readable(flag.ToString())}.";
         }
 
         return null;

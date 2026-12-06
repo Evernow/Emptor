@@ -8,9 +8,14 @@ namespace Emptor.GameData;
 /// <summary>Resolves item names to ids and back, restricted to marketable items.</summary>
 public static class ItemResolver
 {
+    /// <summary>Offline tests only: rows standing in for the Item sheet. Null in the game.</summary>
+    internal static IReadOnlyList<(uint Id, string Name, bool Marketable)>? OfflineSheet { get; set; }
+
     /// <summary>An item can be sold on the marketboard iff it has a search category.</summary>
     public static bool IsMarketable(uint itemId)
     {
+        if (OfflineSheet is { } rows)
+            return rows.Any(r => r.Id == itemId && r.Marketable);
         var sheet = Plugin.DataManager.GetExcelSheet<Item>();
         return sheet.TryGetRow(itemId, out var row) && row.ItemSearchCategory.RowId != 0;
     }
@@ -31,6 +36,8 @@ public static class ItemResolver
 
     public static string GetName(uint itemId)
     {
+        if (OfflineSheet is { } rows)
+            return rows.Where(r => r.Id == itemId).Select(r => r.Name).FirstOrDefault() ?? $"Item {itemId}";
         var sheet = Plugin.DataManager.GetExcelSheet<Item>();
         return sheet.TryGetRow(itemId, out var row) ? row.Name.ExtractText() : $"Item {itemId}";
     }
@@ -45,6 +52,11 @@ public static class ItemResolver
             return 0;
 
         var trimmed = name.Trim();
+        if (OfflineSheet is { } rows)
+        {
+            var hits = rows.Where(r => r.Marketable && string.Equals(r.Name, trimmed, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            return hits.Count == 1 ? hits[0].Id : 0;
+        }
         var sheet = Plugin.DataManager.GetExcelSheet<Item>();
         uint match = 0;
         foreach (var row in sheet)

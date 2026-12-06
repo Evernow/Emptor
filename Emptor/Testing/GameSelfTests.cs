@@ -1147,13 +1147,13 @@ public static class GameSelfTests
             var listed = (await Listings(ctx, ids, regions)).Where(l => !l.Hq).ToList();
             static long Cost(MarketListing l) => l.UnitPrice * l.Quantity;
             var stacks = listed.GroupBy(l => (l.ItemId, l.WorldId))
-                .Select(g => g.OrderBy(Cost).Take(2).ToList())
+                .Select(g => g.OrderBy(AgeBucket).ThenBy(Cost).Take(2).ToList())
                 .Where(p => p.Count == 2 && p.Sum(Cost) * 1.1 <= cap)
                 .OrderBy(p => p.Sum(Cost))
                 .FirstOrDefault();
             if (stacks is null)
             {
-                var one = listed.Where(l => Cost(l) * 1.1 <= cap).OrderBy(Cost).FirstOrDefault();
+                var one = listed.Where(l => Cost(l) * 1.1 <= cap).OrderBy(AgeBucket).ThenBy(Cost).FirstOrDefault();
                 if (one is null) ctx.Skip($"No sample-item stack in {string.Join(", ", regions)} costs under {cap:N0} gil.");
                 stacks = new List<MarketListing> { one! };
                 ctx.Warn("No sample item has two stacks on one world within the limit: the multi-stack purchase loop isn't exercised this run.");

@@ -41,6 +41,7 @@ public sealed class OrderQueue : IDisposable
             FromUi = fromUi,
             State = OrderState.Queued,
             Message = "Queued.",
+            Shown = "Queued.",
         };
         byId[order.OrderId] = order;
 
@@ -72,7 +73,7 @@ public sealed class OrderQueue : IDisposable
             if (order.State == OrderState.Queued)
             {
                 order.State = OrderState.Cancelled;
-                order.Message = "Cancelled before it started.";
+                order.Message = order.Shown = "Cancelled before it started.";
                 order.FinishedUtc = DateTime.UtcNow;
                 return true;
             }
@@ -107,7 +108,7 @@ public sealed class OrderQueue : IDisposable
         if (error is not null)
         {
             next.State = OrderState.Rejected;
-            next.Message = error;
+            next.Message = next.Shown = error;
             next.FinishedUtc = DateTime.UtcNow;
         }
     }
@@ -117,15 +118,17 @@ public sealed class OrderQueue : IDisposable
     private void Remember(string orderId)
     {
         finishedOrder.Add(orderId);
-        while (finishedOrder.Count > MaxRemembered)
+        // Finished orders go oldest first; an unfinished one is never dropped, so past the cap the list grows.
+        for (var i = 0; i < finishedOrder.Count && finishedOrder.Count > MaxRemembered;)
         {
-            var evict = finishedOrder[0];
-            finishedOrder.RemoveAt(0);
-            var order = Get(evict);
-            if (order is null || order.IsTerminal)
-                byId.TryRemove(evict, out _);
-            else
-                finishedOrder.Add(evict); // still running, keep it
+            var id = finishedOrder[i];
+            if (Get(id) is { IsTerminal: false })
+            {
+                i++;
+                continue;
+            }
+            finishedOrder.RemoveAt(i);
+            byId.TryRemove(id, out _);
         }
     }
 

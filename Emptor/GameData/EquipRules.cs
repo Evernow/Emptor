@@ -9,9 +9,10 @@ namespace Emptor.GameData;
 /// <summary>Whether the current job can wear an item: the game's ClassJobCategory and equip level.</summary>
 public static class EquipRules
 {
-    // ClassJobCategory's job columns, in ClassJob row order (ADV = 0, GLA = 1, ... PCT = 42).
+    // ClassJobCategory's job columns, in ClassJob row order (ADV = 0, GLA = 1, ... PCT = 42, BST = 43).
+    // Lumina names BST's column "Unknown0".
     private static readonly PropertyInfo[] JobColumns = typeof(ClassJobCategory).GetProperties()
-        .Where(p => p.PropertyType == typeof(bool) && !p.Name.StartsWith("Unknown", StringComparison.Ordinal))
+        .Where(p => p.PropertyType == typeof(bool) && (!p.Name.StartsWith("Unknown", StringComparison.Ordinal) || p.Name == "Unknown0"))
         .OrderBy(p => p.MetadataToken)
         .ToArray();
 
@@ -50,8 +51,12 @@ public static class EquipRules
         var me = Plugin.ObjectTable.LocalPlayer;
         if (me is null || Plugin.DataManager.GetExcelSheet<EquipRaceCategory>().GetRowOrDefault(equipRaceCategory) is not { } rule)
             return true;
-        var race = me.Customize[0];
-        var female = me.Customize[1] == 1;
+        return RaceAllows(rule, me.Customize[0], me.Customize[1] == 1);
+    }
+
+    /// <summary>The rule allows this race (1-based, Customize[0]) and sex.</summary>
+    public static bool RaceAllows(EquipRaceCategory rule, byte race, bool female)
+    {
         var races = new[] { rule.Hyur, rule.Elezen, rule.Lalafell, rule.Miqote, rule.Roegadyn, rule.AuRa, rule.Hrothgar, rule.Viera };
         return race >= 1 && race <= races.Length && races[race - 1] && (female ? rule.Female : rule.Male);
     }

@@ -690,16 +690,16 @@ public sealed class TripRunner : IDisposable
                 break;
             case OrderState.Failed:
                 leg.State = LegState.Failed;
-                leg.Message = order.Message;
+                leg.Message = order.Shown;
                 if (!t.VisitedWorldIds.Contains(worldId))
                 {
                     t.BlockedWorldIds.Add(worldId);
-                    t.Note($"Couldn't reach {leg.Leg.World.Name}: {order.Message}");
+                    t.Note($"Couldn't reach {leg.Leg.World.Name}: {order.Shown}");
                 }
                 break;
             default:
                 leg.State = LegState.Failed;
-                leg.Message = order.Message;
+                leg.Message = order.Shown;
                 break;
         }
 
@@ -720,45 +720,48 @@ public sealed class TripRunner : IDisposable
 
     private TripRequest? replanRequest;
 
+    /// <summary>The request a re-plan sends: what is still short, excluding only worlds that couldn't be reached.</summary>
+    public static TripRequest ReplanRequest(Trip t, Func<uint, string?> worldName)
+    {
+        // Visited worlds stay in: the boards' own listings stand in for Universalis there.
+        var exclude = t.BlockedWorldIds
+            .Select(worldName).Where(n => n is not null).Cast<string>()
+            .Concat(t.Request.ExcludeWorlds ?? new List<string>()).Distinct().ToList();
+        var original = t.Request.Items.ToDictionary(i => i.Key);
+        return new TripRequest
+        {
+            ClientRequestId = t.Request.ClientRequestId,
+            Preset = t.Request.Preset,
+            HopCostSameRegion = t.Request.HopCostSameRegion,
+            HopCostCrossRegion = t.Request.HopCostCrossRegion,
+            MaxStops = t.Request.MaxStops,
+            MaxTripMinutes = t.Request.MaxTripMinutes,
+            Regions = t.Request.Regions,
+            ExcludeWorlds = exclude,
+            SubtractInventory = false,
+            PriceTolerancePercent = t.Request.PriceTolerancePercent,
+            MaxListingAgeHours = t.Request.MaxListingAgeHours,
+            EndLocation = t.EndLocation,
+            City = t.Request.City,
+            Refresh = true,
+            Observed = new Dictionary<(uint World, uint Item), List<MarketListing>>(t.Observed),
+            Items = t.Items.Values.Where(i => i.Remaining > 0).Select(i =>
+            {
+                original.TryGetValue(i.Key, out var o);
+                return new TripRequestItem
+                {
+                    ItemId = i.ItemId, ItemName = i.Name, Quantity = i.Remaining, Quality = i.Quality,
+                    MaxUnitPrice = o?.MaxUnitPrice ?? 0, Overshoot = o?.Overshoot ?? OvershootPolicy.Allow,
+                    OvershootLimitPercent = o?.OvershootLimitPercent ?? 25, PinWorld = o?.PinWorld,
+                };
+            }).ToList(),
+        };
+    }
+
     private void StepReplan(Trip t)
     {
         if (t.CancelRequested) { Finish(TripState.Cancelled, "Cancelled."); return; }
-        if (replanRequest is null)
-        {
-            // Visited worlds stay in: the boards' own listings stand in for Universalis there.
-            var exclude = t.BlockedWorldIds
-                .Select(id => Worlds.ById(id)?.Name).Where(n => n is not null).Cast<string>()
-                .Concat(t.Request.ExcludeWorlds ?? new List<string>()).Distinct().ToList();
-            var original = t.Request.Items.ToDictionary(i => i.Key);
-            replanRequest = new TripRequest
-            {
-                ClientRequestId = t.Request.ClientRequestId,
-                Preset = t.Request.Preset,
-                HopCostSameRegion = t.Request.HopCostSameRegion,
-                HopCostCrossRegion = t.Request.HopCostCrossRegion,
-                MaxStops = t.Request.MaxStops,
-                MaxTripMinutes = t.Request.MaxTripMinutes,
-                Regions = t.Request.Regions,
-                ExcludeWorlds = exclude,
-                SubtractInventory = false,
-                PriceTolerancePercent = t.Request.PriceTolerancePercent,
-                MaxListingAgeHours = t.Request.MaxListingAgeHours,
-                EndLocation = t.EndLocation,
-                City = t.Request.City,
-                Refresh = true,
-                Observed = new Dictionary<(uint World, uint Item), List<MarketListing>>(t.Observed),
-                Items = t.Items.Values.Where(i => i.Remaining > 0).Select(i =>
-                {
-                    original.TryGetValue(i.Key, out var o);
-                    return new TripRequestItem
-                    {
-                        ItemId = i.ItemId, ItemName = i.Name, Quantity = i.Remaining, Quality = i.Quality,
-                        MaxUnitPrice = o?.MaxUnitPrice ?? 0, Overshoot = o?.Overshoot ?? OvershootPolicy.Allow,
-                        OvershootLimitPercent = o?.OvershootLimitPercent ?? 25, PinWorld = o?.PinWorld,
-                    };
-                }).ToList(),
-            };
-        }
+        replanRequest ??= ReplanRequest(t, id => Worlds.ById(id)?.Name);
 
         var outcome = planner.Plan(replanRequest);
         if (outcome.State == PlanOutcomeState.Pending)

@@ -26,6 +26,10 @@ public static class GearListings
     private static readonly List<DateTime> Sent = new();
     private static DateTime? failedAt;
 
+    // Test seams: the clock and the wait between requests.
+    internal static Func<DateTime> Now = () => DateTime.UtcNow;
+    internal static Func<TimeSpan, CancellationToken, Task> Delay = Task.Delay;
+
     /// <summary>Why no request may go out now, or null when one may.</summary>
     public static string? Refuse(DateTime now, IReadOnlyCollection<DateTime> sent, DateTime? lastFailure)
     {
@@ -43,23 +47,23 @@ public static class GearListings
         try
         {
             var key = $"{where}|{string.Join(',', ids.OrderBy(i => i))}";
-            if (Answers.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.At < Reuse)
+            if (Answers.TryGetValue(key, out var hit) && Now() - hit.At < Reuse)
                 return (hit.Data, null);
-            if (Refuse(DateTime.UtcNow, Sent, failedAt) is { } why)
+            if (Refuse(Now(), Sent, failedAt) is { } why)
                 return (null, why);
-            if (Sent.Count > 0 && DateTime.UtcNow - Sent[^1] < Gap)
-                await Task.Delay(Gap - (DateTime.UtcNow - Sent[^1]), token).ConfigureAwait(false);
-            Sent.RemoveAll(t => DateTime.UtcNow - t > TimeSpan.FromMinutes(1));
-            Sent.Add(DateTime.UtcNow);
+            if (Sent.Count > 0 && Now() - Sent[^1] < Gap)
+                await Delay(Gap - (Now() - Sent[^1]), token).ConfigureAwait(false);
+            Sent.RemoveAll(t => Now() - t > TimeSpan.FromMinutes(1));
+            Sent.Add(Now());
             using var client = new UniversalisClient();
             var data = await client.FetchListings(where, ids, ListingsPerItem, token).ConfigureAwait(false);
             if (data is null)
             {
-                failedAt = DateTime.UtcNow;
-                var cause = UniversalisClient.LastOutage is { } o && DateTime.UtcNow - o.Utc < TimeSpan.FromMinutes(1) ? o.Cause : $"no answer for {where}";
+                failedAt = Now();
+                var cause = UniversalisClient.LastOutage is { } o && Now() - o.Utc < TimeSpan.FromMinutes(1) ? o.Cause : $"no answer for {where}";
                 return (null, $"Universalis is down ({cause})");
             }
-            Answers[key] = (DateTime.UtcNow, data);
+            Answers[key] = (Now(), data);
             return (data, null);
         }
         finally
