@@ -1,0 +1,34 @@
+name: Set up Dalamud
+description: Downloads one Dalamud track (cached by its version) and points DALAMUD_HOME at it.
+inputs:
+  track:
+    required: true
+  version:
+    required: true
+  url:
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache Dalamud ${{ inputs.track }}
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/dalamud/${{ inputs.track }}
+        key: dalamud-${{ inputs.track }}-${{ inputs.version }}
+
+    - name: Download Dalamud ${{ inputs.track }} ${{ inputs.version }}
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $dest = Join-Path $env:RUNNER_TEMP 'dalamud/${{ inputs.track }}'
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Invoke-WebRequest -Uri '${{ inputs.url }}' -OutFile "$env:RUNNER_TEMP/dalamud.zip"
+        Expand-Archive -Path "$env:RUNNER_TEMP/dalamud.zip" -DestinationPath $dest -Force
+
+    - name: Use Dalamud ${{ inputs.track }}
+      shell: pwsh
+      run: |
+        $dest = Join-Path $env:RUNNER_TEMP 'dalamud/${{ inputs.track }}'
+        if (-not (Test-Path "$dest/Dalamud.dll")) { throw "Dalamud ${{ inputs.track }}: no Dalamud.dll in the download" }
+        "DALAMUD_HOME=$dest" >> $env:GITHUB_ENV

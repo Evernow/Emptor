@@ -1,0 +1,76 @@
+name: Dalamud compatibility
+
+# Builds Emptor against each Dalamud track and checks that Dalamud would load it: the fresh build and the
+# latest published release (what users have installed). Every push and PR: release and stg.
+# Daily and on demand: every track. A failed scheduled run emails whoever last changed the cron line below.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 11 * * *'
+
+jobs:
+  tracks:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python .github/scripts/dalamud_tracks.py ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 'main' || 'all' }}
+
+  load:
+    needs: tracks
+    name: Builds and loads (Dalamud ${{ matrix.track }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tracks.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: ./.github/actions/dalamud
+        with:
+          track: ${{ matrix.track }}
+          version: ${{ matrix.version }}
+          url: ${{ matrix.url }}
+
+      - name: Build Emptor (Dalamud ${{ matrix.track }})
+        run: dotnet build Emptor/Emptor.csproj -c Release --nologo
+
+      - name: Build the load check
+        run: dotnet build Emptor.LoadCheck/Emptor.LoadCheck.csproj -c Release --nologo
+
+      - name: Fresh build loads (Dalamud ${{ matrix.track }})
+        id: fresh
+        continue-on-error: true
+        run: dotnet run --project Emptor.LoadCheck/Emptor.LoadCheck.csproj -c Release --no-build -- --plugin Emptor/bin/Release/Emptor --dalamud "${{ env.DALAMUD_HOME }}" --label "fresh build"
+
+      - name: Download the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release download --repo ${{ github.repository }} --pattern Emptor.zip --dir published
+          Expand-Archive published/Emptor.zip -DestinationPath published/Emptor -Force
+          gh release view --repo ${{ github.repository }} --json tagName --jq .tagName
+
+      - name: Published release loads (Dalamud ${{ matrix.track }})
+        id: published
+        continue-on-error: true
+        run: dotnet run --project Emptor.LoadCheck/Emptor.LoadCheck.csproj -c Release --no-build -- --plugin published/Emptor --dalamud "${{ env.DALAMUD_HOME }}" --label "published release"
+
+      - name: Result (Dalamud ${{ matrix.track }})
+        shell: pwsh
+        run: |
+          $fresh = '${{ steps.fresh.outcome }}'; $published = '${{ steps.published.outcome }}'
+          Write-Host "Fresh build: $fresh. Published release: $published."
+          if ($fresh -ne 'success' -or $published -ne 'success') { exit 1 }
