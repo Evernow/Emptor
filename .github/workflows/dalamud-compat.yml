@@ -52,7 +52,10 @@ jobs:
       - name: Fresh build loads (Dalamud ${{ matrix.track }})
         id: fresh
         continue-on-error: true
-        run: dotnet run --project Emptor.LoadCheck/Emptor.LoadCheck.csproj -c Release --no-build -- --plugin Emptor/bin/Release/Emptor --dalamud "${{ env.DALAMUD_HOME }}" --label "fresh build"
+        # The packaged zip, as users install it.
+        run: |
+          Expand-Archive Emptor/bin/Release/Emptor/latest.zip -DestinationPath fresh -Force
+          dotnet run --project Emptor.LoadCheck/Emptor.LoadCheck.csproj -c Release --no-build -- --plugin fresh --dalamud "${{ env.DALAMUD_HOME }}" --label "fresh build"
 
       - name: Download the published release
         env:
