@@ -1,6 +1,6 @@
 name: Offline tests
 
-# Every push and PR: release and stg. Daily and on demand: every Dalamud track (release, stg, apiNN, ...).
+# Every push and PR: release and stg. Daily and on demand: every released Dalamud track (release, stg, a current rc).
 # A failed scheduled run emails whoever last changed the cron line below.
 
 on:
@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '0 11 * * *'
+
+# Next-API tracks (apiNN) are skipped on purpose until Dalamud releases that API; it is then checked
+# automatically through stg and release. See .github/scripts/dalamud_tracks.py.
 
 jobs:
   tracks:

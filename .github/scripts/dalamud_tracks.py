@@ -1,8 +1,10 @@
 """Writes the Dalamud tracks to test as a GitHub Actions matrix.
 
 Tracks are discovered from goatcorp/dalamud-distrib: the root folder is "release", every other folder
-holding a version file is a track. release, stg and every apiNN are always tested; any other track
-(rc, canary) only while its version is not older than release, since a stale folder is not what users run.
+holding a version file is a track. release and stg are always tested; any other track (rc, canary) only
+while its version is not older than release, since a stale folder is not what users run.
+Next-API tracks (apiNN) are skipped on purpose until Dalamud releases that API: it then reaches stg and
+release, which are checked automatically.
 Usage: dalamud_tracks.py all|main   (main = release and stg only)
 """
 import json
@@ -49,15 +51,26 @@ def main():
             release = version
         rows.append({"track": track, "version": version, "url": BASE + prefix + "latest.zip"})
 
-    keep = []
+    keep, skipped = [], []
     for r in rows:
-        always = r["track"] in ("release", "stg") or re.fullmatch(r"api\d+", r["track"])
-        if mode == "main" and r["track"] not in ("release", "stg"):
-            continue
-        if not always and numeric(r["version"]) < numeric(release):
-            print(f"skip {r['track']} {r['version']}: older than release {release}", file=sys.stderr)
-            continue
-        keep.append(r)
+        if re.fullmatch(r"api\d+", r["track"]):
+            skipped.append((r, "next API, not released yet"))
+        elif mode == "main" and r["track"] not in ("release", "stg"):
+            skipped.append((r, "push and PR runs test release and stg only"))
+        elif r["track"] not in ("release", "stg") and numeric(r["version"]) < numeric(release):
+            skipped.append((r, f"older than release {release}"))
+        else:
+            keep.append(r)
+    for r, why in skipped:
+        print(f"skip {r['track']} {r['version']}: {why}", file=sys.stderr)
+
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write("### Dalamud tracks\n\n| Track | Version | |\n|---|---|---|\n")
+            f.writelines(f"| {r['track']} | {r['version']} | tested |\n" for r in keep)
+            f.writelines(f"| {r['track']} | {r['version']} | skipped: {why} |\n" for r, why in skipped)
+            f.write("\n")
 
     print(json.dumps(keep, indent=1), file=sys.stderr)
     out = os.environ.get("GITHUB_OUTPUT")

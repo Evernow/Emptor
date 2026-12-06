@@ -11,6 +11,9 @@ on:
   schedule:
     - cron: '0 11 * * *'
 
+# Next-API tracks (apiNN) are skipped on purpose until Dalamud releases that API; it is then checked
+# automatically through stg and release. See .github/scripts/dalamud_tracks.py.
+
 jobs:
   tracks:
     runs-on: ubuntu-latest
