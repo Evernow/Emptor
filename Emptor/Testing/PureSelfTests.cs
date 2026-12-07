@@ -238,7 +238,7 @@ public static class PureSelfTests
             ctx.Equal(BoardWalker.WalkEnd.Stuck, BoardWalker.EndOfWalk(true, false, 12f, 14f, 4f), "path ended 12 y short");
             ctx.Equal(BoardWalker.WalkEnd.Stuck, BoardWalker.EndOfWalk(false, true, 20f, 22f, 4f), "stalled mid-path");
             ctx.Equal(BoardWalker.WalkEnd.Walking, BoardWalker.EndOfWalk(false, false, 20f, 22f, 4f), "still walking");
-            ctx.Check(BoardChooser.ShardUseFlat < 11f, "inside Lifestream's 11 y flat limit");
+            ctx.Check(BoardChooser.ShardUseFlat < BoardChooser.LifestreamShardRange, "inside Lifestream's range");
         });
 
         yield return T(A, "Shuffling in place is 'stuck' after the window", ctx =>
