@@ -17,10 +17,13 @@ public static class LongTests
 
     public const string OffReason = "turned off in Long tests";
 
-    /// <summary>Measured in run f762b7 (2026-12-05); shown until a run saves its own time.</summary>
+    /// <summary>
+    /// Measured in run f762b7 (2026-12-05), the tour plus an estimated 75 s for its gateway rides; shown until a
+    /// run saves its own time.
+    /// </summary>
     public static readonly IReadOnlyDictionary<string, double> FallbackSeconds = new Dictionary<string, double>
     {
-        [Tour] = 356, [OtherWorld] = 93, [Trip] = 90,
+        [Tour] = 431, [OtherWorld] = 93, [Trip] = 90,
     };
 
     public static IEnumerable<string> Ids => FallbackSeconds.Keys;
@@ -41,13 +44,9 @@ public static class LongTests
     public static List<SelfTest> ForRun(IEnumerable<SelfTest> allowed, ICollection<string> off)
         => allowed.Select(t => off.Contains(t.Id) ? TurnedOff(t) : t).ToList();
 
-    public static SelfTest TurnedOff(SelfTest t) => new()
-    {
-        Area = t.Area, Name = t.Name, Kind = t.Kind, Description = t.Description, Timeout = t.Timeout, Pure = t.Pure, AlsoMoves = t.AlsoMoves,
-        Body = ctx =>
-        {
-            ctx.Skip(OffReason);
-            return Task.CompletedTask;
-        },
-    };
+    public static SelfTest TurnedOff(SelfTest t) => t.SkippedFor(OffReason);
+
+    /// <summary>Whether this run really runs the tour's part <paramref name="part"/> (queued, not turned off or disallowed).</summary>
+    public static bool RunsTourPart(IEnumerable<SelfTest> run, string part)
+        => run.Any(t => t.Id == Tour && t.SkipReason is null && (t.RunParts is null || t.RunParts.Contains(part)));
 }

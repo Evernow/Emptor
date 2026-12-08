@@ -173,6 +173,10 @@ public sealed class Configuration : IPluginConfiguration
     [Newtonsoft.Json.JsonProperty(ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace)]
     public List<string> SelfTestLongOff { get; set; } = new();
 
+    /// <summary>Self-tests ticked for "Run selected": test ids, and "id#part" for parts of a test.</summary>
+    [Newtonsoft.Json.JsonProperty(ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace)]
+    public List<string> SelfTestSelected { get; set; } = new();
+
     /// <summary>Last measured seconds of each long self-test, for the "about N min" labels.</summary>
     [Newtonsoft.Json.JsonProperty(ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace)]
     public Dictionary<string, double> SelfTestSeconds { get; set; } = new();

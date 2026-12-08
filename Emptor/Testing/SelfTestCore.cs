@@ -59,6 +59,46 @@ public sealed class SelfTest
     public required Func<TestContext, Task> Body { get; init; }
 
     public string Id => $"{Area}/{Name}";
+
+    /// <summary>Steps that can be run on their own (the tour's city boards). Empty: the test runs whole.</summary>
+    public IReadOnlyList<string> Parts { get; init; } = Array.Empty<string>();
+
+    /// <summary>The parts this run asked for; null runs them all.</summary>
+    public IReadOnlySet<string>? RunParts { get; init; }
+
+    /// <summary>This test, running only <paramref name="parts"/> (null: all of it).</summary>
+    public SelfTest WithParts(IReadOnlySet<string>? parts) => new()
+    {
+        Area = Area, Name = Name, Kind = Kind, Description = Description, Timeout = Timeout, Pure = Pure, AlsoMoves = AlsoMoves,
+        Body = Body, Parts = Parts, RunParts = parts,
+    };
+
+    /// <summary>Set when this entry only reports itself skipped (turned off, or not allowed).</summary>
+    public string? SkipReason { get; init; }
+
+    /// <summary>This test, reporting itself skipped for <paramref name="reason"/>.</summary>
+    public SelfTest SkippedFor(string reason) => new()
+    {
+        Area = Area, Name = Name, Kind = Kind, Description = Description, Timeout = Timeout, Pure = Pure, AlsoMoves = AlsoMoves,
+        Parts = Parts, RunParts = RunParts, SkipReason = reason,
+        Body = ctx =>
+        {
+            ctx.Skip(reason);
+            return Task.CompletedTask;
+        },
+    };
+}
+
+/// <summary>
+/// What Emptor has running (orders, trips), so a stopped run can cancel what its test started. The plugin's
+/// implementation reads the order queue and trip runner; null outside the game.
+/// </summary>
+public interface ISelfTestWork
+{
+    /// <summary>Ids of the orders and trips not yet finished.</summary>
+    Task<IReadOnlyCollection<string>> Open();
+
+    Task Cancel(IReadOnlyCollection<string> ids);
 }
 
 public sealed class TestFailedException(string message) : Exception(message);
@@ -71,14 +111,35 @@ public sealed class TestContext
     private readonly List<string> notes;
     private readonly TestLogger? log;
 
-    public TestContext(CancellationToken token, List<string> notes, TestLogger? log = null)
+    public TestContext(CancellationToken token, List<string> notes, TestLogger? log = null, IReadOnlySet<string>? parts = null,
+        List<string>? failedParts = null)
     {
         Token = token;
         this.notes = notes;
         this.log = log;
+        Parts = parts;
+        this.failedParts = failedParts ?? new();
     }
 
+    private readonly List<string> failedParts;
+
     public CancellationToken Token { get; }
+
+    /// <summary>The parts this run asked for; null: all of them.</summary>
+    public IReadOnlySet<string>? Parts { get; }
+
+    /// <summary>Whether to run the part <paramref name="part"/>.</summary>
+    public bool RunsPart(string part) => Parts is null || Parts.Contains(part);
+
+    /// <summary>A part had a problem: "Select failed from last run" ticks it.</summary>
+    public void PartFailed(string part)
+    {
+        lock (failedParts)
+        {
+            if (!failedParts.Contains(part))
+                failedParts.Add(part);
+        }
+    }
 
     /// <summary>Set by <see cref="Warn"/>: the test passes, but with a caveat worth reading.</summary>
     public string? Warning { get; private set; }
@@ -160,6 +221,9 @@ public sealed class TestResult
     public string Message { get; set; } = string.Empty;
     public TimeSpan Duration { get; set; }
     public List<string> Notes { get; } = new();
+
+    /// <summary>The test's parts that had a problem (see <see cref="TestContext.PartFailed"/>).</summary>
+    public List<string> FailedParts { get; } = new();
 }
 
 /// <summary>Runs tests one at a time, in order, recording results as it goes.</summary>
@@ -181,29 +245,51 @@ public sealed class SelfTestRunner
     /// <summary>The latest run's id (the log's "selftest abc123"); lets one test reuse another's result in the same run.</summary>
     public static string? CurrentRunId { get; private set; }
 
+    /// <summary>The latest run's list, as queued: lets a test see whether another (or a part of it) is in the run.</summary>
+    public static IReadOnlyList<SelfTest> CurrentTests { get; private set; } = Array.Empty<SelfTest>();
+
     public void Cancel() => cts?.Cancel();
+
+    /// <summary>Emptor's orders and trips, so a stopped run can cancel what its test started. Null: nothing to clean.</summary>
+    public ISelfTestWork? Work { get; set; }
+
+    /// <summary>How long a stopped run waits for Emptor to finish cancelling what the test started.</summary>
+    public static TimeSpan StopWait { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>Where run, test and check lines go (the log file's queue). Null: nowhere.</summary>
     public Action<Emptor.Logging.LogLevel, string>? LogSink { get; set; }
 
-    public static async Task RunOne(TestResult r, CancellationToken token, TestLogger? log = null)
+    public static async Task RunOne(TestResult r, CancellationToken token, TestLogger? log = null, ISelfTestWork? work = null)
     {
         var sw = Stopwatch.StartNew();
         r.Status = TestStatus.Running;
         r.Notes.Clear();
+        r.FailedParts.Clear();
         log?.TestStart(r.Test);
+        var openBefore = work is null ? null : await work.Open().ConfigureAwait(false);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(r.Test.Timeout);
-        var ctx = new TestContext(timeout.Token, r.Notes, log);
+        var ctx = new TestContext(timeout.Token, r.Notes, log, r.Test.RunParts, r.FailedParts);
         try
         {
             var task = r.Test.Body(ctx);
-            var done = await Task.WhenAny(task, Task.Delay(r.Test.Timeout + TimeSpan.FromSeconds(1), token)).ConfigureAwait(false);
+            // A never-ending delay: a stop is noticed through the token below, not by this finishing early.
+            var limit = Task.Delay(r.Test.Timeout + TimeSpan.FromSeconds(1), CancellationToken.None);
+            var stopped = Task.Delay(Timeout.Infinite, token);
+            var done = await Task.WhenAny(task, limit, stopped).ConfigureAwait(false);
+            if (done == stopped || (done != task && token.IsCancellationRequested))
+                throw new OperationCanceledException(token);
             if (done != task)
                 throw new TestFailedException($"Timed out after {r.Test.Timeout.TotalSeconds:0}s.");
             await task.ConfigureAwait(false);
             r.Status = ctx.Warning is null ? TestStatus.Passed : TestStatus.Warning;
             r.Message = ctx.Warning ?? "OK";
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            // Whatever a stopped test threw on its way out, the run was stopped.
+            r.Status = TestStatus.Skipped;
+            r.Message = "Cancelled.";
         }
         catch (TestSkippedException ex)
         {
@@ -214,11 +300,6 @@ public sealed class SelfTestRunner
         {
             r.Status = TestStatus.Failed;
             r.Message = ex.Message;
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            r.Status = TestStatus.Skipped;
-            r.Message = "Cancelled.";
         }
         catch (OperationCanceledException)
         {
@@ -231,8 +312,42 @@ public sealed class SelfTestRunner
             r.Message = $"{ex.GetType().Name}: {ex.Message}";
             log?.Exception(ex);
         }
+        if (token.IsCancellationRequested && r.Status == TestStatus.Skipped && work is not null)
+            await StopStarted(r, work, openBefore!, log).ConfigureAwait(false);
         r.Duration = sw.Elapsed;
         log?.TestEnd(r);
+    }
+
+    /// <summary>A stopped test's orders and trips: cancel them and wait (up to <see cref="StopWait"/>) until they have ended.</summary>
+    private static async Task StopStarted(TestResult r, ISelfTestWork work, IReadOnlyCollection<string> openBefore, TestLogger? log)
+    {
+        try
+        {
+            var started = (await work.Open().ConfigureAwait(false)).Except(openBefore).ToList();
+            if (started.Count == 0)
+                return;
+            await work.Cancel(started).ConfigureAwait(false);
+            var sw = Stopwatch.StartNew();
+            while ((await work.Open().ConfigureAwait(false)).Intersect(started).Any())
+            {
+                if (sw.Elapsed > StopWait)
+                {
+                    var still = $"Stopped; cancelled {started.Count} order(s)/trip(s) it started, but some were still running after {StopWait.TotalSeconds:0.#} s.";
+                    r.Notes.Add(still);
+                    log?.Warning(still);
+                    return;
+                }
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+            var note = $"Stopped; cancelled {started.Count} order(s)/trip(s) it started.";
+            r.Notes.Add(note);
+            log?.Note(note);
+        }
+        catch (Exception ex)
+        {
+            r.Notes.Add($"Stopped; cancelling what it started failed: {ex.Message}");
+            log?.Exception(ex);
+        }
     }
 
     /// <summary>
@@ -253,6 +368,7 @@ public sealed class SelfTestRunner
         var token = cts.Token;
         var list = Results;
         CurrentRunId = TestLogger.NewRunId();
+        CurrentTests = list.Select(r => r.Test).ToList();
         var log = LogSink is { } sink ? new TestLogger(CurrentRunId, sink) : null;
         log?.RunStart(string.Join("; ", new[] { origin, context, $"{list.Count} test(s) queued" }.Where(s => s.Length > 0)));
         var started = Stopwatch.StartNew();
@@ -269,7 +385,7 @@ public sealed class SelfTestRunner
                         continue;
                     }
                     Current = r;
-                    await RunOne(r, token, log).ConfigureAwait(false);
+                    await RunOne(r, token, log, Work).ConfigureAwait(false);
                 }
             }
             finally
@@ -289,6 +405,10 @@ public sealed class SelfTestRunner
         foreach (var r in results)
         {
             sb.Append(System.Globalization.CultureInfo.InvariantCulture, $"[{r.Status}] {r.Test.Id}");
+            if (r.Test.RunParts is { } parts)
+                sb.Append(" [parts: ").Append(string.Join(", ", r.Test.Parts.Where(parts.Contains))).Append(']');
+            if (r.FailedParts.Count > 0)
+                sb.Append(" [problem parts: ").Append(string.Join(", ", r.FailedParts)).Append(']');
             if (r.Status != TestStatus.Passed) sb.Append(" - ").Append(r.Message);
             if (r.Notes.Count > 0) sb.Append(" (").Append(string.Join("; ", r.Notes.ToArray())).Append(')');
             sb.Append('\n');

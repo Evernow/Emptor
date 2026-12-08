@@ -54,6 +54,9 @@ public static class BoardChooser
     /// </summary>
     public const float LiveShardMatchFlat = 15f;
 
+    /// <summary>How close a gateway walk gets: in Lifestream's own walk range of an aetheryte, at a shard's use distance.</summary>
+    public static float GatewayReach(GatewayStep step) => step.AethernetTo == 0 ? GatewayWalkRange - 8f : ShardUseFlat;
+
     /// <summary>After asking Lifestream for the aethernet: this long without any sign of it means it wasn't taken.</summary>
     public static readonly TimeSpan GatewayQuiet = TimeSpan.FromSeconds(6);
 

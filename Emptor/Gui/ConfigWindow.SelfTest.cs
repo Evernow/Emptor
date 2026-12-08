@@ -89,6 +89,7 @@ public sealed partial class ConfigWindow
         ImGui.EndGroup();
 
         DrawLongTests(allTests);
+        DrawSelection(allTests);
 
         var allowed = LongTests.ForRun(allTests.Where(t => t.AllowedBy(Config.SelfTestAllowMoves, Config.SelfTestAllowSpend)), Config.SelfTestLongOff);
 
@@ -110,6 +111,15 @@ public sealed partial class ConfigWindow
                 ImGui.BeginDisabled();
             if (ImGui.Button($"Run all allowed ({allowed.Count})"))
                 _ = RunAllAllowed(allowed);
+            ImGui.SameLine();
+            var selected = SelectedRun(allTests);
+            var noneTicked = selected.Count == 0;
+            if (noneTicked)
+                ImGui.BeginDisabled();
+            if (ImGui.Button($"Run selected ({selected.Count})"))
+                _ = RunSelected(selected);
+            if (noneTicked)
+                ImGui.EndDisabled();
             ImGui.SameLine();
             if (ImGui.Button("Check gear test"))
                 _ = CheckGear();
@@ -220,13 +230,107 @@ public sealed partial class ConfigWindow
         }
     }
 
+    /// <summary>
+    /// The test tree: areas, their tests and the tests' parts, each with a box. An area's or a test's box ticks
+    /// everything under it; "partly" marks one with only some of it ticked.
+    /// </summary>
+    private void DrawSelection(IReadOnlyList<SelfTest> tests)
+    {
+        if (!ImGui.CollapsingHeader($"Choose tests ({Config.SelfTestSelected.Count} ticked)"))
+            return;
+        var selected = Config.SelfTestSelected;
+        var changed = false;
+        if (ImGui.SmallButton("Select all")) { TestSelection.Set(selected, TestSelection.Leaves(tests), true); changed = true; }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Select none")) { selected.Clear(); changed = true; }
+        ImGui.SameLine();
+        var failed = TestSelection.Failed(plugin.SelfTests.Results);
+        var noFailures = failed.Count == 0;
+        if (noFailures)
+            ImGui.BeginDisabled();
+        if (ImGui.SmallButton($"Select failed from last run ({failed.Count})"))
+        {
+            selected.Clear();
+            selected.AddRange(failed);
+            changed = true;
+        }
+        if (noFailures)
+            ImGui.EndDisabled();
+        ImGui.TextDisabled("\"Run selected\" runs only what is ticked. Moving and buying still need their boxes above, and each buy keeps "
+                           + "the gil limit; a ticked long test runs even when turned off under Long tests.");
+
+        foreach (var area in tests.GroupBy(t => t.Area))
+        {
+            var areaLeaves = TestSelection.Leaves(area).ToList();
+            changed |= GroupBox($"area:{area.Key}", areaLeaves, selected);
+            if (!ImGui.TreeNode(GroupLabel(area.Key, $"area:{area.Key}", areaLeaves, selected)))
+                continue;
+            foreach (var t in area)
+            {
+                if (t.Parts.Count == 0)
+                {
+                    var on = selected.Contains(t.Id);
+                    if (ImGui.Checkbox($"{t.Name}##sel{t.Id}", ref on)) { TestSelection.Set(selected, new[] { t.Id }, on); changed = true; }
+                    continue;
+                }
+                var testLeaves = TestSelection.Leaves(t).ToList();
+                changed |= GroupBox($"test:{t.Id}", testLeaves, selected);
+                if (!ImGui.TreeNode(GroupLabel(t.Name, $"test:{t.Id}", testLeaves, selected)))
+                    continue;
+                foreach (var part in t.Parts)
+                {
+                    var key = TestSelection.Key(t, part);
+                    var on = selected.Contains(key);
+                    if (ImGui.Checkbox($"{part}##sel{key}", ref on)) { TestSelection.Set(selected, new[] { key }, on); changed = true; }
+                }
+                ImGui.TreePop();
+            }
+            ImGui.TreePop();
+        }
+        if (changed)
+            Config.Save();
+    }
+
+    /// <summary>A box for a group of leaves, its tree node to follow on the same line. Returns whether it changed the selection.</summary>
+    private static bool GroupBox(string id, List<string> leaves, List<string> selected)
+    {
+        var on = TestSelection.Of(leaves, selected) == TestSelection.State.On;
+        var changed = ImGui.Checkbox($"##box{id}", ref on);
+        if (changed)
+            TestSelection.Click(selected, leaves);
+        ImGui.SameLine();
+        return changed;
+    }
+
+    private static string GroupLabel(string label, string id, List<string> leaves, List<string> selected)
+        => $"{label}{(TestSelection.Of(leaves, selected) == TestSelection.State.Mixed ? " (partly)" : string.Empty)}##node{id}";
+
+    /// <summary>The ticked tests for "Run selected": ticked overrides Long tests; moving and buying still need their opt-ins.</summary>
+    private List<SelfTest> SelectedRun(IReadOnlyList<SelfTest> tests)
+        => TestSelection.Gated(TestSelection.ForRun(tests, Config.SelfTestSelected), Config.SelfTestAllowMoves, Config.SelfTestAllowSpend);
+
+    private async System.Threading.Tasks.Task RunSelected(List<SelfTest> run)
+    {
+        try
+        {
+            await plugin.SelfTests.RunAsync(run, "button: Run selected", RunContext(offlineOnly: false) + $"; selected: {TestSelection.Describe(run)}");
+            SaveLongTimes();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[Emptor] Run selected failed");
+            Logging.EmptorLog.Warn($"Run selected failed: {ex}");
+        }
+    }
+
     /// <summary>Keeps each long test's last real duration for its label.</summary>
     private void SaveLongTimes()
     {
         var runner = plugin.SelfTests;
         var changed = false;
         foreach (var r in runner.Results)
-            if (LongTests.IsLong(r.Test.Id) && r.Status is TestStatus.Passed or TestStatus.Warning or TestStatus.Failed && r.Duration > TimeSpan.Zero)
+            if (LongTests.IsLong(r.Test.Id) && r.Test.RunParts is null
+                && r.Status is TestStatus.Passed or TestStatus.Warning or TestStatus.Failed && r.Duration > TimeSpan.Zero)
             {
                 Config.SelfTestSeconds[r.Test.Id] = Math.Round(r.Duration.TotalSeconds);
                 changed = true;

@@ -111,6 +111,16 @@ public static class Aetherytes
         return best;
     }
 
+    /// <summary>
+    /// Where a gateway walk to <paramref name="spot"/> heads. Sheet positions come from map markers (no height, a few
+    /// yalms off), so walk to the aetheryte or shard the game has loaded (<paramref name="live"/>) when there is one.
+    /// </summary>
+    public static Vector3 GatewayWalkTarget(AetherSpot spot, out IGameObject? live)
+    {
+        live = LiveNear(spot.Position, BoardChooser.LiveShardMatchFlat);
+        return live?.Position ?? spot.Position;
+    }
+
     private static AetherSpot ToSpot(Row r) => new(r.Id, r.MasterId, r.TerritoryId, r.Position, r.Name, IsUnlocked(r.Id));
 
     private static void Build()

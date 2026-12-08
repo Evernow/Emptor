@@ -1,20 +1,36 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
+using System.Threading.Tasks;
 using Emptor.Planning;
-using Emptor.Testing;
 
-namespace Emptor.Tests.General;
+namespace Emptor.Testing;
 
-/// <summary>The gateway detour's aethernet: asking Lifestream only in its range, and noticing when it didn't act.</summary>
-internal static class GatewayTests
+/// <summary>
+/// The gateway detour's aethernet: asking Lifestream only in its range, and noticing when it didn't act.
+/// Pure, so they run in the Self-test tab and offline.
+/// </summary>
+public static class GatewayPureTests
 {
     // Lifestream's own rule (Utils.GetValidAetheryte): under 11 y on the flat and under 11 y in 3D.
     private static bool LifestreamUses(Vector3 player, Vector3 shard)
         => Vector2.Distance(new Vector2(player.X, player.Z), new Vector2(shard.X, shard.Z)) < 11f
            && Vector3.Distance(player, shard) < 11f;
 
-    public static IEnumerable<SelfTest> Tests()
+    private const string A = "Gateway";
+
+    private static SelfTest T(string name, Action<TestContext> body, string description)
+        => new()
+        {
+            Area = A, Name = name, Description = description, Kind = TestKind.Offline, Pure = true,
+            Timeout = TimeSpan.FromSeconds(120),
+            Body = ctx => { body(ctx); return Task.CompletedTask; },
+        };
+
+    public static IEnumerable<SelfTest> All()
     {
-        yield return GeneralTests.T("Gateway", "Emptor asks for an aethernet only where Lifestream would take it", ctx =>
+        yield return T("Emptor asks for an aethernet only where Lifestream would take it", ctx =>
         {
             var rng = new Random(4711);
             int inRange = 0, outOfRange = 0;
@@ -48,7 +64,7 @@ internal static class GatewayTests
             ctx.Note($"{inRange:N0} positions in range, {outOfRange:N0} out of range");
         }, "200,000 random player and shard positions, levels above and below included: Emptor's range check never asks where Lifestream's own rule (under 11 y flat and 3D) would refuse, and always asks once comfortably inside it.");
 
-        yield return GeneralTests.T("Gateway", "An aethernet Lifestream didn't take is noticed early, and a taken one never is", ctx =>
+        yield return T("An aethernet Lifestream didn't take is noticed early, and a taken one never is", ctx =>
         {
             foreach (var zoned in new[] { false, true })
             {

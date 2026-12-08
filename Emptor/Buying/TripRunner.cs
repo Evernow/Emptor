@@ -87,6 +87,9 @@ public sealed class TripRunner : IDisposable
 
     public IReadOnlyList<Trip> Recent => remembered.ToList();
 
+    /// <summary>Ids of the trips queued or running.</summary>
+    public List<string> OpenIds() => (trip is null ? queued : queued.Prepend(trip)).Where(t => !t.IsTerminal).Select(t => t.TripId).ToList();
+
     /// <summary>What the trip is doing right now, for the UI.</summary>
     public string Activity => phase switch
     {

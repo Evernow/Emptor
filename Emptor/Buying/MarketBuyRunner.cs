@@ -71,7 +71,7 @@ public sealed class MarketBuyRunner : IDisposable
     private static readonly TimeSpan LifestreamSettle = TimeSpan.FromSeconds(2.5);
     // The zone navmesh takes a few seconds to build right after a teleport.
     private static readonly TimeSpan NavmeshBuildTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan GatewayTimeout = TimeSpan.FromSeconds(45);
+    internal static readonly TimeSpan GatewayTimeout = TimeSpan.FromSeconds(45);
 
     private readonly PurchaseConfirmationWatcher watcher = new();
     // The confirm dialog our purchase click raised, and the equip-checkbox steps on it.
@@ -599,15 +599,15 @@ public sealed class MarketBuyRunner : IDisposable
                         // Lifestream accepts the request from anywhere, then gives up without a word when no shard is
                         // in its range, so check the real shard first. (Not found: ask anyway; GatewayWait notices quickly.)
                         var me = GameState.PlayerPosition();
-                        if (Aetherytes.LiveNear(step.WalkTo.Position, BoardChooser.LiveShardMatchFlat) is { } shard
-                            && !BoardChooser.InShardRange(me, shard.Position))
+                        Aetherytes.GatewayWalkTarget(step.WalkTo, out var shard);
+                        if (shard is not null && !BoardChooser.InShardRange(me, shard.Position))
                         {
                             if (!gatewayRewalked)
                             {
                                 gatewayRewalked = true;
                                 gatewayStep = step with { WalkTo = step.WalkTo with { Position = shard.Position } };
                                 Diag($"Gateway: {ShardDistance(me, shard.Position, step.WalkTo.Name)}, outside Lifestream's range; walking to the shard itself");
-                                walker.Start(shard.Position, BoardChooser.ShardUseFlat, step.WalkTo.Name);
+                                walker.StartGateway(gatewayStep);
                                 return;
                             }
                             Diag($"Gateway: {ShardDistance(me, shard.Position, step.WalkTo.Name)}, outside Lifestream's range; Lifestream will teleport instead. {Snap()}");
@@ -1789,21 +1789,16 @@ public sealed class MarketBuyRunner : IDisposable
             Diag($"Gateway: {step.WalkTo.Name} is the way to a world-change aetheryte, but navigation is unavailable; Lifestream will teleport.");
             return false;
         }
-        // A shard's sheet position can have no height (map-marker positions are flat); vnavmesh then picks a
-        // standing spot on the wrong level, out of Lifestream's range. Walk to the shard the game has loaded.
-        if (step.WalkTo.IsShard && Aetherytes.LiveNear(step.WalkTo.Position, BoardChooser.LiveShardMatchFlat) is { } live)
-        {
-            var shift = Vector3.Distance(live.Position, step.WalkTo.Position);
-            if (shift > 1f)
-                Diag($"Gateway: {step.WalkTo.Name} is at ({live.Position.X:0},{live.Position.Y:0},{live.Position.Z:0}), {shift:0}y from its map position");
-            step = step with { WalkTo = step.WalkTo with { Position = live.Position } };
-        }
+        // With no height vnavmesh picks a standing spot on the wrong level, out of Lifestream's range.
+        var target = Aetherytes.GatewayWalkTarget(step.WalkTo, out var live);
+        if (live is not null && Vector3.Distance(target, step.WalkTo.Position) > 1f)
+            Diag($"Gateway: {step.WalkTo.Name} is at ({target.X:0},{target.Y:0},{target.Z:0}), {Vector3.Distance(target, step.WalkTo.Position):0}y from its map position");
+        step = step with { WalkTo = step.WalkTo with { Position = target } };
         gatewayStep = step;
         gatewayRewalked = false;
         walker.Diag = Diag;
         walker.Log = m => Log?.Invoke(m);
-        var reach = step.AethernetTo == 0 ? BoardChooser.GatewayWalkRange - 8f : BoardChooser.ShardUseFlat;
-        walker.Start(step.WalkTo.Position, reach, step.WalkTo.Name);
+        walker.StartGateway(step);
         Diag($"Gateway: walking to {step.WalkTo.Name} ({Vector3.Distance(GameState.PlayerPosition(), step.WalkTo.Position):0}y)"
              + (step.AethernetTo == 0 ? "" : $" for the aethernet to {Aetherytes.NameOf(step.AethernetTo)}"));
         Log?.Invoke(step.AethernetTo == 0

@@ -90,6 +90,7 @@ public sealed class Plugin : IDalamudPlugin
         TripPlanner = new TripPlanningService(Listings);
         Trips = new TripRunner(Orders, TripPlanner, Listings);
         ipc = new EmptorIpc(Orders, Runner, Prices, TripPlanner, Trips);
+        SelfTests.Work = new Testing.PluginTestWork(Orders, Trips);
 
         configWindow = new ConfigWindow(this);
         Runner.Log = line => { EmptorLog.Info(line); configWindow.AppendLog(line); };

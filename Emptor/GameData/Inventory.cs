@@ -73,6 +73,58 @@ public static class Inventory
         }
     }
 
+    /// <summary>The four main bags.</summary>
+    public static readonly InventoryType[] Bags = { InventoryType.Inventory1, InventoryType.Inventory2, InventoryType.Inventory3, InventoryType.Inventory4 };
+
+    /// <summary>Units of an item in the four main bags, NQ and HQ (not the crystal bag).</summary>
+    public static unsafe int InBags(uint itemId)
+    {
+        try
+        {
+            var im = InventoryManager.Instance();
+            if (im == null)
+                return 0;
+            var n = 0;
+            foreach (var bag in Bags)
+                n += im->GetItemCountInContainer(itemId, bag, false) + im->GetItemCountInContainer(itemId, bag, true);
+            return n;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, $"[Emptor] Bag count for {itemId} failed.");
+            return 0;
+        }
+    }
+
+    /// <summary>Every item id with a stack in the four main bags.</summary>
+    public static unsafe System.Collections.Generic.List<uint> BagItemIds()
+    {
+        var ids = new System.Collections.Generic.HashSet<uint>();
+        try
+        {
+            var im = InventoryManager.Instance();
+            if (im == null)
+                return new();
+            foreach (var bag in Bags)
+            {
+                var c = im->GetInventoryContainer(bag);
+                if (c == null)
+                    continue;
+                for (var i = 0; i < c->Size; i++)
+                {
+                    var slot = c->GetInventorySlot(i);
+                    if (slot != null && slot->ItemId != 0)
+                        ids.Add(slot->ItemId);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[Emptor] Reading the bags failed.");
+        }
+        return new(ids);
+    }
+
     /// <summary>Empty slots across the four main bags.</summary>
     public static unsafe int FreeBagSlots()
     {
