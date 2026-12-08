@@ -37,11 +37,46 @@ public static class BoardChooser
     public const float GatewayWalkRange = 30f;
 
     /// <summary>
-    /// Flat distance to walk to before Lifestream takes an aethernet shard. Lifestream uses one
-    /// within 11 y flat and 15 y in 3D (Utils.GetValidAetheryte); 8 leaves room for a shard's
-    /// sheet position being off from its model.
+    /// Lifestream only uses an aetheryte or shard within this on the flat and in 3D
+    /// (Utils.GetValidAetheryte: d2d &lt; 11 and d3d &lt; 11).
+    /// </summary>
+    public const float LifestreamShardRange = 11f;
+
+    /// <summary>
+    /// Flat distance to walk to before Lifestream takes an aethernet shard. 8 leaves room for a
+    /// shard's sheet position being off from its model; <see cref="InShardRange"/> checks the real one.
     /// </summary>
     public const float ShardUseFlat = 8f;
+
+    /// <summary>
+    /// How far (flat) a loaded aetheryte object may be from a shard's sheet position and still be that
+    /// shard. Map-marker positions are a few yalms off; a city's shards are much farther apart.
+    /// </summary>
+    public const float LiveShardMatchFlat = 15f;
+
+    /// <summary>How close a gateway walk gets: in Lifestream's own walk range of an aetheryte, at a shard's use distance.</summary>
+    public static float GatewayReach(GatewayStep step) => step.AethernetTo == 0 ? GatewayWalkRange - 8f : ShardUseFlat;
+
+    /// <summary>After asking Lifestream for the aethernet: this long without any sign of it means it wasn't taken.</summary>
+    public static readonly TimeSpan GatewayQuiet = TimeSpan.FromSeconds(6);
+
+    /// <summary>
+    /// Lifestream will use the shard at <paramref name="shard"/> from <paramref name="player"/>: inside its range
+    /// on the flat and in 3D, less <paramref name="margin"/>. Lifestream accepts an aethernet request from
+    /// anywhere and only then looks for a shard in range, so asking from farther away silently does nothing.
+    /// This is Lifestream's city rule only (it uses 4.6 y in housing districts and a per-zone limit for custom
+    /// aethernets); gateway detours only happen in cities.
+    /// </summary>
+    public static bool InShardRange(Vector3 player, Vector3 shard, float margin = 0.5f)
+        => Vector2.Distance(new Vector2(player.X, player.Z), new Vector2(shard.X, shard.Z)) < LifestreamShardRange - margin
+           && Vector3.Distance(player, shard) < LifestreamShardRange - margin;
+
+    /// <summary>
+    /// Lifestream didn't take the aethernet it accepted: no sign of it (busy, a loading screen) for
+    /// <paramref name="quiet"/>, and the character is still in the same zone, near where it asked.
+    /// </summary>
+    public static bool AethernetNotTaken(bool zoned, float movedFlat, TimeSpan quiet)
+        => !zoned && movedFlat < 5f && quiet >= GatewayQuiet;
 
     public static BoardChoice? Choose(IReadOnlyList<BoardOption> options, uint currentTerritory,
         bool moreHopsAfter, long? gatewayTeleportGil, EstimatorTimings timings)

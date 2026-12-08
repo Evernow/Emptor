@@ -50,7 +50,8 @@ public sealed class TestLogger
     {
         passed = 0;
         failed = 0;
-        Write(LogLevel.Info, $"start {t.Area} / {t.Name} ({KindName(t)})");
+        Write(LogLevel.Info, $"start {t.Area} / {t.Name} ({KindName(t)})"
+                             + (t.RunParts is { } parts ? $" parts: {string.Join(", ", t.Parts.Where(parts.Contains))}" : string.Empty));
     }
 
     public void Pass(string message)

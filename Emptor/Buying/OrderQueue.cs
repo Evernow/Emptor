@@ -56,6 +56,9 @@ public sealed class OrderQueue : IDisposable
 
     public BuyOrder? Get(string orderId) => byId.TryGetValue(orderId, out var o) ? o : null;
 
+    /// <summary>Ids of the orders queued or running.</summary>
+    public List<string> OpenIds() => byId.Values.Where(o => !o.IsTerminal).Select(o => o.OrderId).ToList();
+
     public bool Cancel(string orderId)
     {
         var order = Get(orderId);

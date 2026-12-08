@@ -15,7 +15,7 @@ namespace Emptor.Testing;
 public static class PureSelfTests
 {
     public static IEnumerable<SelfTest> All()
-        => PlannerTests().Concat(EstimateTests()).Concat(WalkTests()).Concat(ReturnTests()).Concat(UniqueTests()).Concat(CompatTests()).Concat(BoardTests()).Concat(TimingTests()).Concat(ReplanTests()).Concat(LogLineTests()).Concat(ParserTests()).Concat(LogSelfTests.All()).Concat(RegionTests()).Concat(FrameworkTests());
+        => PlannerTests().Concat(EstimateTests()).Concat(WalkTests()).Concat(ReturnTests()).Concat(UniqueTests()).Concat(CompatTests()).Concat(BoardTests()).Concat(GatewayPureTests.All()).Concat(TimingTests()).Concat(ReplanTests()).Concat(LogLineTests()).Concat(ParserTests()).Concat(LogSelfTests.All()).Concat(RegionTests()).Concat(FrameworkTests());
 
     private static SelfTest T(string area, string name, Action<TestContext> body, string description = "")
         => new()
@@ -238,7 +238,7 @@ public static class PureSelfTests
             ctx.Equal(BoardWalker.WalkEnd.Stuck, BoardWalker.EndOfWalk(true, false, 12f, 14f, 4f), "path ended 12 y short");
             ctx.Equal(BoardWalker.WalkEnd.Stuck, BoardWalker.EndOfWalk(false, true, 20f, 22f, 4f), "stalled mid-path");
             ctx.Equal(BoardWalker.WalkEnd.Walking, BoardWalker.EndOfWalk(false, false, 20f, 22f, 4f), "still walking");
-            ctx.Check(BoardChooser.ShardUseFlat < 11f, "inside Lifestream's 11 y flat limit");
+            ctx.Check(BoardChooser.ShardUseFlat < BoardChooser.LifestreamShardRange, "inside Lifestream's range");
         });
 
         yield return T(A, "Shuffling in place is 'stuck' after the window", ctx =>
@@ -855,7 +855,7 @@ public static class PureSelfTests
             SelfTestRunner.RunOne(r, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
             ctx.Equal(TestStatus.Skipped, r.Status, "the turned-off tour reports");
             ctx.Equal(LongTests.OffReason, r.Message, "with the reason");
-            ctx.Equal("about 6 min", LongTests.About(LongTests.Seconds(LongTests.Tour, null)), "the tour's label without a measured time");
+            ctx.Equal("about 7 min", LongTests.About(LongTests.Seconds(LongTests.Tour, null)), "the tour's label without a measured time");
             ctx.Equal("about 2 min", LongTests.About(LongTests.Seconds(LongTests.Tour, new Dictionary<string, double> { [LongTests.Tour] = 120 })), "a measured time wins");
 
             var settings = new Newtonsoft.Json.JsonSerializerSettings();

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using Emptor.GameData;
+using Emptor.Planning;
 
 namespace Emptor.Buying;
 
@@ -49,6 +50,7 @@ public sealed class BoardWalker
     private float reach;
     private string what = "the board";
     private float spotSearchY = SpotSearchY;
+    private float spotSearchFlat = SpotSearchXZ;
     private Vector3 spot;
     private Step step;
     private DateTime stepStartedUtc;
@@ -63,12 +65,14 @@ public sealed class BoardWalker
     /// Walk to within <paramref name="reachDistance"/> of <paramref name="boardPos"/>.
     /// <paramref name="label"/> names the target in messages ("the board", "your start spot").
     /// </summary>
-    public void Start(Vector3 boardPos, float reachDistance, string label = "the board", float searchHeight = SpotSearchY)
+    public void Start(Vector3 boardPos, float reachDistance, string label = "the board", float searchHeight = SpotSearchY,
+        float searchFlat = SpotSearchXZ)
     {
         board = boardPos;
         reach = reachDistance;
         what = label;
         spotSearchY = searchHeight;
+        spotSearchFlat = searchFlat;
         rebuilt = false;
         jumped = false;
         FailReason = null;
@@ -107,8 +111,7 @@ public sealed class BoardWalker
         {
             case Step.FindSpot:
             {
-                if (Navigation.NearestPoint(board, SpotSearchXZ, spotSearchY) is not { } p
-                    || SpotOutOfReach(p, board, reach))
+                if (StandingSpot(board, reach, spotSearchY, spotSearchFlat) is not { } p)
                     return Unreachable($"vnavmesh's map has no standing spot within reach of {what}");
                 spot = p;
                 Go(Step.Pathfind);
@@ -189,7 +192,7 @@ public sealed class BoardWalker
                 else if (since > RebuildStartTimeout)
                 {
                     // Too quick to catch, or it didn't start; either way the mesh is usable.
-                    Go(Step.Pathfind);
+                    Go(Step.FindSpot);
                 }
                 return Status.Working;
             }
@@ -199,7 +202,8 @@ public sealed class BoardWalker
                 if (Navigation.BuildProgress() < 0 && Navigation.IsReady())
                 {
                     Diag?.Invoke($"Walker: map rebuilt in {since.TotalSeconds:0}s");
-                    Go(Step.Pathfind);
+                    // A spot from the old map may be gone, and one may exist now that didn't.
+                    Go(Step.FindSpot);
                     return Status.Working;
                 }
                 if (since > RebuildTimeout)
@@ -261,6 +265,23 @@ public sealed class BoardWalker
         return WalkEnd.Stuck;
     }
 
+    /// <summary>Where a walk to <paramref name="target"/> heads: vnavmesh's nearest standing spot within reach, or null.</summary>
+    public static Vector3? StandingSpot(Vector3 target, float reach, float searchHeight = SpotSearchY, float searchFlat = SpotSearchXZ)
+        => Navigation.NearestPoint(target, searchFlat, searchHeight) is { } p && !SpotOutOfReach(p, target, reach) ? p : null;
+
+    /// <summary>
+    /// A world hop's gateway walk to <paramref name="step"/>'s spot. To a main aetheryte any ground within the reach will
+    /// do (Lifestream walks the rest; the crystal's base can be wider than the usual search); to a shard, close by.
+    /// </summary>
+    public void StartGateway(GatewayStep step)
+        => Start(step.WalkTo.Position, BoardChooser.GatewayReach(step), step.WalkTo.Name, SpotSearchY, GatewaySearchFlat(step));
+
+    /// <summary>Where <see cref="StartGateway"/> heads, without walking.</summary>
+    public static Vector3? GatewaySpot(GatewayStep step)
+        => StandingSpot(step.WalkTo.Position, BoardChooser.GatewayReach(step), SpotSearchY, GatewaySearchFlat(step));
+
+    private static float GatewaySearchFlat(GatewayStep step) => step.AethernetTo == 0 ? BoardChooser.GatewayReach(step) : SpotSearchXZ;
+
     /// <summary>Spot selection: a standing spot farther than this on the flat is out of reach.</summary>
     public static bool SpotOutOfReach(Vector3 spot, Vector3 target, float reach) => Horizontal(spot, target) > reach - 0.3f;
 
@@ -307,23 +328,29 @@ public sealed class BoardWalker
     /// </summary>
     private bool ReachesSpot(List<Vector3> waypoints, out string why)
     {
+        why = RouteProblem(waypoints, GameState.PlayerPosition(), spot, board, reach, what) ?? string.Empty;
+        return why.Length == 0;
+    }
+
+    /// <summary>
+    /// Why a vnavmesh route to <paramref name="spot"/> won't do, or null. Its last leg can be a straight line off the
+    /// map (to a spot on an island, a garden behind a wall): that only matters before the walk is within
+    /// <paramref name="reach"/> of <paramref name="target"/>, where the walker stops anyway.
+    /// </summary>
+    public static string? RouteProblem(List<Vector3> waypoints, Vector3 from, Vector3 spot, Vector3 target, float reach, string what)
+    {
         var last = waypoints[^1];
         if (Vector3.Distance(last, spot) > 1f)
-        {
-            why = $"vnavmesh's path ends {Vector3.Distance(last, spot):0}y short of {what}";
-            return false;
-        }
-        var prev = waypoints.Count >= 2 ? waypoints[^2] : GameState.PlayerPosition();
+            return $"vnavmesh's path ends {Vector3.Distance(last, spot):0}y short of {what}";
+        var prev = waypoints.Count >= 2 ? waypoints[^2] : from;
         foreach (var p in WalkMath.Samples(prev, last, SampleStep))
         {
+            if (Vector3.Distance(p, target) <= reach)
+                return null;
             if (Navigation.IsPointOnMesh(p, OnMeshHalfY) == false)
-            {
-                why = $"vnavmesh has no walkable way to {what} (its route cuts off the map {Vector3.Distance(p, last):0}y before {what})";
-                return false;
-            }
+                return $"vnavmesh has no walkable way to {what} (its route cuts off the map {Vector3.Distance(p, last):0}y before {what})";
         }
-        why = string.Empty;
-        return true;
+        return null;
     }
 
     private static float Horizontal(Vector3 a, Vector3 b) => Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));

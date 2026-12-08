@@ -35,8 +35,18 @@ public static class GameSelfTests
     private static Task Game(Action a) => Plugin.Framework.RunOnFrameworkThread(a);
 
     private static SelfTest T(string area, string name, TestKind kind, Func<TestContext, Task> body, int timeoutSeconds = 30, string description = "",
-        bool alsoMoves = false)
-        => new() { Area = area, Name = name, Kind = kind, Body = body, Timeout = TimeSpan.FromSeconds(timeoutSeconds), Description = description, AlsoMoves = alsoMoves };
+        bool alsoMoves = false, IReadOnlyList<string>? parts = null)
+        => new()
+        {
+            Area = area, Name = name, Kind = kind, Body = body, Timeout = TimeSpan.FromSeconds(timeoutSeconds), Description = description, AlsoMoves = alsoMoves,
+            Parts = parts ?? Array.Empty<string>(),
+        };
+
+    /// <summary>The tour's part for what rides along at the boards: unique-item and LootGoblin checks, and the API buy.</summary>
+    public const string TourChecksPart = "Board checks and API buy";
+
+    /// <summary>The tour's parts: one per city board, then the checks that ride along.</summary>
+    public static IReadOnlyList<string> TourParts => MarketCities.All.Select(c => c.Display).Append(TourChecksPart).ToList();
 
     private static List<string> SampleNames => Config.SelfTestItems.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList();
 
@@ -311,6 +321,27 @@ public static class GameSelfTests
             }
             return Task.CompletedTask;
         });
+
+        yield return T(A, "Allagan Tools counts the bags as Emptor does", TestKind.Offline, async ctx =>
+        {
+            await RequireLoggedIn(ctx);
+            if (!await Game(AllaganToolsCheck.Available))
+                ctx.Skip("Allagan Tools isn't loaded or initialized.");
+            var rows = await Game(() => Inventory.BagItemIds().Select(id => (
+                Id: id,
+                Ours: Inventory.InBags(id),
+                Theirs: Inventory.Bags.Select(b => AllaganToolsCheck.Count(id, (int)b)).ToList())).ToList());
+            if (rows.Count == 0)
+                ctx.Skip("The bags are empty.");
+            foreach (var r in rows)
+            {
+                var name = await Game(() => ItemResolver.GetName(r.Id));
+                var theirs = r.Theirs.All(n => n is not null) ? r.Theirs.Sum(n => (long)n!.Value) : (long?)null;
+                ctx.Check(theirs == r.Ours, $"{name}: Allagan Tools counts {theirs?.ToString(CultureInfo.InvariantCulture) ?? "nothing (no answer)"} in the bags, Emptor {r.Ours}");
+            }
+            ctx.Note($"{rows.Count} item(s) in the bags compared");
+        }, 60, "Every item with a stack in the four bags: Allagan Tools' count in Inventory1-4 equals Emptor's own. Proves the purchase "
+               + "check's IPC wiring without buying anything; skipped when Allagan Tools isn't there.");
 
         yield return T(A, "Helper plugins (Lifestream, vnavmesh)", TestKind.Offline, async ctx =>
         {
@@ -998,11 +1029,74 @@ public static class GameSelfTests
     private static async Task<JsonElement> RunOrder(TestContext ctx, string json, TimeSpan timeout)
     {
         ctx.Detail($"SubmitOrder request: {json}");
+        var before = await AllaganBefore(ctx, ReplyItems(Json(json)).Select(i => i.ItemId));
         var submit = Json(await IpcGame("Emptor.SubmitOrder", json));
         ctx.Check(Str(submit, "state") != "rejected", $"SubmitOrder state {Str(submit, "state")}: {Str(submit, "message")}");
         var reply = await AwaitOrder(ctx, Str(submit, "orderId"), timeout);
         ctx.Detail($"GetOrder reply: {reply.GetRawText()}");
+        await AllaganAfter(ctx, before, ReplyItems(reply).GroupBy(i => i.ItemId).ToDictionary(g => g.Key, g => g.Sum(i => i.Bought)));
         return reply;
+    }
+
+    /// <summary>itemId and purchasedQuantity of each entry of a request's or reply's "items".</summary>
+    private static List<(uint ItemId, int Bought)> ReplyItems(JsonElement e)
+        => e.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray()
+                .Where(i => i.TryGetProperty("itemId", out var id) && id.ValueKind == JsonValueKind.Number)
+                .Select(i => (i.TryGetProperty("itemId", out var id) ? id.GetUInt32() : 0u,
+                              i.TryGetProperty("purchasedQuantity", out var q) && q.ValueKind == JsonValueKind.Number ? q.GetInt32() : 0))
+                .ToList()
+            : new();
+
+    private static string? allaganUnavailableRun;
+
+    /// <summary>
+    /// Allagan Tools' counts of these items before a buy, for <see cref="AllaganAfter"/>; null (noted once a run)
+    /// when Allagan Tools isn't there.
+    /// </summary>
+    private static async Task<Dictionary<uint, uint>?> AllaganBefore(TestContext ctx, IEnumerable<uint> itemIds)
+    {
+        var ids = itemIds.Where(id => id != 0).Distinct().ToList();
+        var counts = await Game(() => AllaganToolsCheck.Available() ? ids.Select(id => (id, n: AllaganToolsCheck.Count(id))).ToList() : null);
+        if (counts is null || counts.Any(c => c.n is null))
+        {
+            if (SelfTestRunner.CurrentRunId != allaganUnavailableRun)
+            {
+                allaganUnavailableRun = SelfTestRunner.CurrentRunId;
+                ctx.Note("Allagan Tools not available: independent purchase check skipped.");
+            }
+            return null;
+        }
+        return counts.ToDictionary(c => c.id, c => c.n!.Value);
+    }
+
+    /// <summary>
+    /// Allagan Tools saw exactly what Emptor reported bought: its count rose by that much (it updates from inventory
+    /// events, so give it up to 10 s), and not at all where Emptor bought nothing.
+    /// </summary>
+    private static async Task AllaganAfter(TestContext ctx, Dictionary<uint, uint>? before, Dictionary<uint, int> bought)
+    {
+        if (before is null)
+            return;
+        foreach (var (id, start) in before)
+        {
+            var n = bought.GetValueOrDefault(id);
+            long seen = 0;
+            async Task<bool> Matches()
+            {
+                seen = (long)(await Game(() => AllaganToolsCheck.Count(id)) ?? start) - start;
+                return seen == n;
+            }
+            if (n > 0)
+                await ctx.WaitUntil(Matches, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(500));
+            else
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), ctx.Token);
+                await Matches();
+            }
+            var name = await Game(() => ItemResolver.GetName(id));
+            ctx.Check(seen == n, $"Allagan Tools saw {seen:+0;-0;+0} of {name} (Emptor reported {n})");
+        }
     }
 
     /// <summary>A one-item Emptor.SubmitOrder order, polled through Emptor.GetOrder.</summary>
@@ -1038,12 +1132,20 @@ public static class GameSelfTests
 
         yield return T(A, "Visit every market board", TestKind.MovesCharacter, BoardTour, 2400,
             "Teleports to each city's board on this world and reads listings at each one. Along the way: the unique-item "
-            + "checks, and (when buying is allowed) the one API buy. Ends with the trip back to where you started.");
+            + "checks, (when buying is allowed) the one API buy, and in Gridania, Limsa Lominsa and Ul'dah a world hop's "
+            + "walk and free aethernet to the world-change aetheryte (no hop). Ends with the trip back to where you started. "
+            + "Its parts (one per city, and the board checks) can be ticked on their own.", parts: TourParts);
+
+        yield return T(A, "Gateway walks here: each ends where Lifestream can take over", TestKind.Offline, GatewayWalksHere, 120,
+            "In Gridania, Limsa Lominsa or Ul'dah, without moving: every aetheryte and shard of this zone is found as a loaded "
+            + "object, no two as the same one, and vnavmesh's path to where a world hop's gateway walk heads ends inside "
+            + "Lifestream's range of the real shard (11 y flat and 3D), or within the walk's reach of the real aetheryte. "
+            + "Run it once in each zone of the three cities.");
 
         yield return T(A, "Board checks without the tour", TestKind.Online, async ctx =>
         {
             await RequireLoggedIn(ctx);
-            if (LongTests.TourRuns(Config.SelfTestAllowMoves, Config.SelfTestLongOff)) ctx.Skip("The market board tour runs these checks.");
+            if (LongTests.RunsTourPart(SelfTestRunner.CurrentTests, TourChecksPart)) ctx.Skip("The market board tour runs these checks.");
             if (await Game(() => Plugin.Instance.Orders.IsBusy || Plugin.Instance.Trips.IsBusy)) ctx.Skip("Something is already running.");
             var skipTravel = await AtABoard(ctx);
             var world = await Game(() => Worlds.CurrentWorld()!.Name);
@@ -1110,7 +1212,7 @@ public static class GameSelfTests
         yield return T(A, "Buy one item through the API here (capped)", TestKind.SpendsGil, async ctx =>
         {
             await RequireLoggedIn(ctx);
-            if (LongTests.TourRuns(Config.SelfTestAllowMoves, Config.SelfTestLongOff)) ctx.Skip("The market board tour does this buy.");
+            if (LongTests.RunsTourPart(SelfTestRunner.CurrentTests, TourChecksPart)) ctx.Skip("The market board tour does this buy.");
             if (await Game(() => Plugin.Instance.Orders.IsBusy || Plugin.Instance.Trips.IsBusy)) ctx.Skip("Something is already running.");
             var skipTravel = await AtABoard(ctx);
             var world = await Game(() => Worlds.CurrentWorld()!.Name);
@@ -1172,6 +1274,7 @@ public static class GameSelfTests
                 req.Items.Add(new TripRequestItem { ItemId = unique, Quantity = 1 });
 
             var gilBefore = await Game(() => GameState.GetGil());
+            var allagan = await AllaganBefore(ctx, req.Items.Select(i => i.ItemId));
             var trip = await Game(() => Plugin.Instance.Trips.Submit(req, null, fromUi: false));
             var done = await ctx.WaitUntil(() => Task.FromResult(trip.IsTerminal), TimeSpan.FromMinutes(18), TimeSpan.FromSeconds(1));
             if (!done)
@@ -1188,6 +1291,7 @@ public static class GameSelfTests
             ctx.Check(trip.TotalGilSpent <= cap, SpentText(trip.TotalGilSpent, cap));
             ctx.Equal(startWorld, await Game(() => Worlds.CurrentWorld()?.Id ?? 0), "back on the start world");
             CheckGil(ctx, gilBefore, await Game(() => GameState.GetGil()), trip.TotalGilSpent, "the trip", travelFees: true);
+            await AllaganAfter(ctx, allagan, trip.Items.Values.GroupBy(i => i.ItemId).ToDictionary(g => g.Key, g => g.Sum(i => i.Bought)));
 
             var planned = trip.Plan?.Legs.SelectMany(l => l.Items).Where(i => i.ItemId == item1).Sum(i => i.Purchases.Count) ?? 0;
             var made = trip.Legs.Where(l => l.Order is not null).SelectMany(l => l.Order!.Items).Where(r => r.ItemId == item1).Sum(r => r.Purchases.Count);
@@ -1275,6 +1379,161 @@ public static class GameSelfTests
         return near;
     }
 
+    private static async Task GatewayWalksHere(TestContext ctx)
+    {
+        await RequireLoggedIn(ctx);
+        if (await GatewayWalkChecks(ctx.Check, ctx.Note) is { } skip)
+            ctx.Skip(skip);
+    }
+
+    /// <summary>
+    /// Every aetheryte and shard of the zone a world hop's gateway walk can head for, without moving: found as its
+    /// own loaded object, and the walker's route there accepted and ending where Lifestream takes over. The skip
+    /// reason when nothing here can be checked.
+    /// </summary>
+    private static async Task<string?> GatewayWalkChecks(Action<bool, string> check, Action<string> note)
+    {
+        if (!Config.UseNavigation)
+            return "Walking with vnavmesh is turned off in the settings.";
+        if (!await Game(() => Navigation.Available && Navigation.IsReady()))
+            return "vnavmesh isn't loaded or its map of this zone isn't ready.";
+        var (me, spots) = await Game(() => (GameState.PlayerPosition(),
+            Aetherytes.InTerritory(GameState.TerritoryId).Where(s => BoardChooser.Gateways.Contains(s.MasterId)).ToList()));
+        if (spots.Count == 0)
+            return "Not in Gridania, Limsa Lominsa or Ul'dah: no gateway walk starts here.";
+
+        // The object as the game has it, independent of the walk target the runner picks.
+        var real = await Game(() => spots.Select(s => Aetherytes.LiveNear(s.Position, BoardChooser.LiveShardMatchFlat) is { } o
+            ? (Id: (ulong?)o.GameObjectId, Pos: o.Position) : (null, default)).ToList());
+        var loaded = Enumerable.Range(0, spots.Count).Where(i => real[i].Id is not null).ToList();
+        foreach (var i in Enumerable.Range(0, spots.Count).Except(loaded))
+            note($"{spots[i].Name}: not loaded from here");
+        if (loaded.Count == 0)
+            return "No aetheryte or shard of this zone is loaded from here.";
+        foreach (var g in loaded.GroupBy(i => real[i].Id).Where(g => g.Count() > 1))
+            check(false, $"{string.Join(" and ", g.Select(i => spots[i].Name))} resolve to the same object");
+
+        foreach (var i in loaded)
+        {
+            var spot = spots[i];
+            var real3 = real[i].Pos;
+            var step = new GatewayStep(spot, spot.IsShard ? spot.MasterId : 0);
+            var target = await Game(() => Aetherytes.GatewayWalkTarget(spot, out _));
+            var (end, problem) = await WalkEnd(me, step with { WalkTo = spot with { Position = target } });
+            if (end is not { } e)
+            {
+                check(false, $"{spot.Name}: {problem}");
+                continue;
+            }
+            var reach = BoardChooser.GatewayReach(step);
+            if (spot.IsShard)
+                check(BoardChooser.InShardRange(e, real3),
+                    $"{spot.Name}: the walk ends {ShardGap(e, real3)}, outside Lifestream's {BoardChooser.LifestreamShardRange:0} y");
+            else
+                check(ReturnPlanner.Flat(e, real3) <= reach, $"{spot.Name}: the walk ends {ShardGap(e, real3)}, past its {reach:0} y reach");
+            var old = spot.Position == target ? end : (await WalkEnd(me, step)).End;
+            note($"{spot.Name}: walk ends {ShardGap(e, real3)}; to the map position it would end "
+                 + (old is { } o ? ShardGap(o, real3) : "nowhere (no spot or accepted route)"));
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// A world hop's gateway detour from the board, as the runner does it: walk to the shard, take the free aethernet
+    /// to the world-change aetheryte. No world hop.
+    /// </summary>
+    private static async Task GatewayRide(TestContext ctx, string city, List<string> failures)
+    {
+        var step = await Game(() => BoardChooser.GatewayDetour(GameState.PlayerPosition(), Aetherytes.InTerritory(GameState.TerritoryId)));
+        if (step is null)
+        {
+            ctx.Note("  gateway: already within Lifestream's reach");
+            return;
+        }
+        if (!Config.UseNavigation || !await Game(() => Navigation.Available && Navigation.IsReady()))
+        {
+            ctx.Note("  gateway: skipped, walking with vnavmesh is off or its map isn't ready");
+            return;
+        }
+        var sw = Stopwatch.StartNew();
+        // Right after an order the board window is still closing.
+        await ctx.WaitUntil(() => Game(() => !Lifestream.IsBusy() && !GameState.IsBetweenAreas && !MarketBoardUi.IsBoardOpen() && !MarketBoardUi.IsResultOpen()),
+            TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(250));
+        var (target, shard) = await Game(() => (Aetherytes.GatewayWalkTarget(step.WalkTo, out var live), live?.Position));
+        var walker = new BoardWalker { Diag = m => Emptor.Logging.EmptorLog.Diag(m) };
+        await Game(() => walker.StartGateway(step with { WalkTo = step.WalkTo with { Position = target } }));
+        var status = BoardWalker.Status.Working;
+        await ctx.WaitUntil(async () => (status = await Game(() => walker.Update(System.Numerics.Vector3.Distance(GameState.PlayerPosition(), target)))) != BoardWalker.Status.Working,
+            TimeSpan.FromMinutes(2), TimeSpan.FromMilliseconds(50));
+        if (status != BoardWalker.Status.Arrived)
+        {
+            await Game(walker.Stop);
+            failures.Add($"{city} gateway: the walk to {step.WalkTo.Name} " + (status == BoardWalker.Status.Failed ? $"failed ({walker.FailReason})" : "didn't end in 2 minutes"));
+            return;
+        }
+        if (step.AethernetTo == 0)
+        {
+            ctx.Note($"  gateway: walked to {step.WalkTo.Name} in {sw.Elapsed.TotalSeconds:0} s");
+            return;
+        }
+
+        var me = await Game(GameState.PlayerPosition);
+        if (shard is not { } s)
+        {
+            failures.Add($"{city} gateway: {step.WalkTo.Name} isn't loaded, so its real position is unknown");
+            return;
+        }
+        if (!BoardChooser.InShardRange(me, s))
+        {
+            failures.Add($"{city} gateway: the walk ended {ShardGap(me, s)}, outside Lifestream's {BoardChooser.LifestreamShardRange:0} y");
+            return;
+        }
+        var (gate, from) = await Game(() => (Aetherytes.Spot(step.AethernetTo), GameState.TerritoryId));
+        if (gate is null || !await Game(() => Lifestream.AethernetTo(step.AethernetTo)))
+        {
+            failures.Add($"{city} gateway: Lifestream refused the aethernet to {Aetherytes.NameOf(step.AethernetTo)}");
+            return;
+        }
+        // The runner's own arrival and "not taken" rules, watched for the whole ride.
+        var lastSignal = DateTime.UtcNow;
+        var notTaken = false;
+        var arrived = await ctx.WaitUntil(() => Game(() =>
+        {
+            var busy = Lifestream.IsBusy();
+            if (busy || GameState.IsBetweenAreas)
+                lastSignal = DateTime.UtcNow;
+            notTaken |= BoardChooser.AethernetNotTaken(GameState.TerritoryId != from, ReturnPlanner.Flat(GameState.PlayerPosition(), me), DateTime.UtcNow - lastSignal);
+            return GameState.TerritoryId == gate.TerritoryId && !GameState.IsBetweenAreas && !busy
+                   && System.Numerics.Vector3.Distance(GameState.PlayerPosition(), gate.Position) <= BoardChooser.GatewayWalkRange;
+        }), MarketBuyRunner.GatewayTimeout, TimeSpan.FromMilliseconds(100));
+        if (!arrived)
+            failures.Add($"{city} gateway: no arrival at {gate.Name} within {MarketBuyRunner.GatewayTimeout.TotalSeconds:0} s of asking for the aethernet");
+        if (notTaken)
+            failures.Add($"{city} gateway: the 'not taken' rule fired during the aethernet ride");
+        ctx.Note($"  gateway test ride, no hop follows: {step.WalkTo.Name} -> {gate.Name} in {sw.Elapsed.TotalSeconds:0} s, the walk ended {ShardGap(me, s)}");
+    }
+
+    /// <summary>
+    /// Where a gateway walk's route ends, without moving, judged as the walker judges it (its spot search, path query
+    /// and route check); null and why when the walker would refuse it.
+    /// </summary>
+    private static async Task<(System.Numerics.Vector3? End, string Problem)> WalkEnd(System.Numerics.Vector3 from, GatewayStep step)
+    {
+        var spot = await Game(() => BoardWalker.GatewaySpot(step));
+        if (spot is not { } s)
+            return (null, "vnavmesh has no standing spot within the walk's reach");
+        var path = await Game(() => Navigation.Pathfind(from, s));
+        if (path is null || await Task.WhenAny(path, Task.Delay(TimeSpan.FromSeconds(15))) != path || !path.IsCompletedSuccessfully
+            || path.Result is not { Count: > 0 } p)
+            return (null, "vnavmesh found no path");
+        var problem = await Game(() => BoardWalker.RouteProblem(p, from, s, step.WalkTo.Position, BoardChooser.GatewayReach(step), step.WalkTo.Name));
+        return problem is null ? (p[^1], "") : (null, problem);
+    }
+
+    private static string ShardGap(System.Numerics.Vector3 at, System.Numerics.Vector3 shard)
+        => string.Create(CultureInfo.InvariantCulture,
+            $"{ReturnPlanner.Flat(at, shard):0.0} y flat, {System.Numerics.Vector3.Distance(at, shard):0.0} y 3D from it");
+
     private static async Task BoardTour(TestContext ctx)
     {
         await RequireLoggedIn(ctx);
@@ -1286,8 +1545,10 @@ public static class GameSelfTests
         ctx.Note($"Start: {anchor.Describe()} ({anchor.Kind}).");
 
         var failures = new List<string>();
-        var extras = new Queue<(string Name, Func<Task> Run)>(await BoardChecks(ctx, world, skipTravel: false));
-        if (Config.SelfTestAllowSpend)
+        var extraFailures = 0;
+        var withChecks = ctx.RunsPart(TourChecksPart);
+        var extras = new Queue<(string Name, Func<Task> Run)>(withChecks ? await BoardChecks(ctx, world, skipTravel: false) : Array.Empty<(string, Func<Task>)>());
+        if (withChecks && Config.SelfTestAllowSpend)
         {
             var uniqueListings = await Listings(ctx, await Game(ItemResolver.UniqueMarketable), world);
             extras.Enqueue(("API buy", () => BuyThroughApi(ctx, uniqueListings, skipTravel: false)));
@@ -1304,7 +1565,12 @@ public static class GameSelfTests
                 ctx.Note($"  {name}: ok");
             }
             catch (TestSkippedException ex) { ctx.Note($"  {name}: skipped ({ex.Message})"); }
-            catch (TestFailedException ex) { failures.Add($"{name}: {ex.Message}"); }
+            catch (TestFailedException ex)
+            {
+                failures.Add($"{name}: {ex.Message}");
+                extraFailures++;
+                ctx.PartFailed(TourChecksPart);
+            }
         }
 
         // The city we're in first: no teleport for it.
@@ -1313,15 +1579,32 @@ public static class GameSelfTests
             .OrderBy(c => BoardTerritory.GetValueOrDefault(c.Key) == here ? 0 : 1)
             .ToList();
         var visited = 0;
+        var picked = cities.Count(c => ctx.RunsPart(c.Display));
         for (var i = 0; i < cities.Count; i++)
         {
             var c = cities[i];
+            if (!ctx.RunsPart(c.Display))
+                continue;
+            var (failedBefore, extraBefore) = (failures.Count, extraFailures);
+            try
+            {
+                await TourCity(c, i);
+            }
+            finally
+            {
+                if (failures.Count - failedBefore > extraFailures - extraBefore)
+                    ctx.PartFailed(c.Display);
+            }
+        }
+
+        async Task TourCity(MarketCity c, int i)
+        {
             var aetheryte = ReturnPlanner.CityAetheryte[c.Key];
             var board = BoardTerritory[c.Key];
             if (!await Game(() => Aetherytes.IsUnlocked(aetheryte)))
             {
                 ctx.Note($"{c.Display}: skipped, its aetheryte isn't attuned.");
-                continue;
+                return;
             }
             var sw = Stopwatch.StartNew();
             var city = await Game(() => Aetherytes.Spot(aetheryte)?.TerritoryId ?? 0);
@@ -1329,7 +1612,7 @@ public static class GameSelfTests
             if (now != board && now != city && !await TeleportTo(ctx, aetheryte, city))
             {
                 failures.Add($"{c.Display}: the teleport to {await Game(() => Aetherytes.NameOf(aetheryte))} didn't arrive.");
-                continue;
+                return;
             }
 
             // From the aetheryte the order finds the board itself: a walk, or the city's own route.
@@ -1342,7 +1625,7 @@ public static class GameSelfTests
             catch (TestFailedException ex)
             {
                 failures.Add($"{c.Display}: {ex.Message}");
-                continue;
+                return;
             }
             var item = e.GetProperty("items")[0];
             var reason = Str(item, "stoppedReason");
@@ -1354,19 +1637,29 @@ public static class GameSelfTests
             if (Str(e, "state") != "completed" || reason is not ("QuantityMet" or "NoListings"))
             {
                 failures.Add($"{c.Display}: {Str(e, "state")} / {reason} ({Str(e, "message")})");
-                continue;
+                return;
             }
             if (at != board)
                 failures.Add($"{c.Display}: read listings in zone {at}, not at the {c.Display} board (zone {board}).");
             visited++;
             await RunExtra();
+            if (BoardChooser.Gateways.Contains(aetheryte))
+            {
+                // The standalone check only sees the zone the run starts in; here it sees each world-change city's board zone.
+                var skip = await GatewayWalkChecks((ok, m) => { if (!ok) failures.Add($"{c.Display} gateway walks: {m}"); }, m => ctx.Note($"  gateway walks: {m}"));
+                if (skip is not null)
+                    ctx.Note($"  gateway walks: skipped ({skip})");
+                await GatewayRide(ctx, c.Display, failures);
+            }
         }
 
         // Checks left over (cities skipped): run them at the last board.
         if (visited > 0)
             while (extras.Count > 0)
                 await RunExtra();
-        ctx.Note($"Visited {visited} of {cities.Count} boards.");
+        ctx.Note($"Visited {visited} of {picked} board(s) picked ({cities.Count} in all).");
+        if (picked == 0)
+            ctx.Skip(withChecks ? "No city board is ticked: the board checks need one to stand at." : "No part of the tour is ticked.");
 
         // Back to where the tour started.
         var settings = await Game(() => StartAnchors.SettingsFor(null));
@@ -1387,7 +1680,7 @@ public static class GameSelfTests
         if (done && !back.BackAtStart)
             ctx.Warn($"Not back at the exact start: {back.Outcome}");
 
-        ctx.Check(visited > 0, $"{visited} board(s) visited");
+        ctx.Check(visited > 0, $"{visited} of {picked} picked board(s) visited");
         ctx.Check(failures.Count == 0, $"board problems: {TestContext.Names(failures, " | ")}");
     }
 

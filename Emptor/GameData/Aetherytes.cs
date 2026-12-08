@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.Types;
 using Emptor.Planning;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using Lumina.Excel.Sheets;
@@ -84,6 +86,39 @@ public static class Aetherytes
             Plugin.Log.Warning(ex, "[Emptor] Reading the teleport list failed.");
         }
         return list;
+    }
+
+    /// <summary>
+    /// The aetheryte or shard object the game has loaded nearest to <paramref name="near"/>, within
+    /// <paramref name="flatRange"/> on the flat (a map-marker position has no height), or null.
+    /// This is the object Lifestream looks for, at its real position and height.
+    /// </summary>
+    public static IGameObject? LiveNear(Vector3 near, float flatRange)
+    {
+        IGameObject? best = null;
+        var bestDistance = float.MaxValue;
+        foreach (var o in Plugin.ObjectTable)
+        {
+            if (o.ObjectKind != ObjectKind.Aetheryte || !o.IsTargetable)
+                continue;
+            var d = ReturnPlanner.Flat(o.Position, near);
+            if (d <= flatRange && d < bestDistance)
+            {
+                best = o;
+                bestDistance = d;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Where a gateway walk to <paramref name="spot"/> heads. Sheet positions come from map markers (no height, a few
+    /// yalms off), so walk to the aetheryte or shard the game has loaded (<paramref name="live"/>) when there is one.
+    /// </summary>
+    public static Vector3 GatewayWalkTarget(AetherSpot spot, out IGameObject? live)
+    {
+        live = LiveNear(spot.Position, BoardChooser.LiveShardMatchFlat);
+        return live?.Position ?? spot.Position;
     }
 
     private static AetherSpot ToSpot(Row r) => new(r.Id, r.MasterId, r.TerritoryId, r.Position, r.Name, IsUnlocked(r.Id));
