@@ -842,6 +842,18 @@ public static class GameSelfTests
             ctx.Check(v >= 5, $"ApiVersion {v}: LootGoblin needs 1 for orders, 4 for cities, 5 for prices.");
         });
 
+        yield return T(A, "ApiVersion 7 has GetCheapestPerWorld", TestKind.Offline, async ctx =>
+        {
+            var v = await Game(() => Plugin.PluginInterface.GetIpcSubscriber<int>("Emptor.ApiVersion").InvokeFunc());
+            ctx.Check(v >= 7, $"ApiVersion {v}: LootGoblin looks for 7 before it calls GetCheapestPerWorld.");
+            var e = Json(await IpcGame("Emptor.GetCheapestPerWorld", JsonSerializer.Serialize(new { itemId = 1, region = "North-America", perWorld = 3, refresh = true })));
+            ctx.Equal("rejected", Str(e, "state"), "an unmarketable item is rejected");
+            LgString(ctx, e, "message", "GetCheapestPerWorld");
+            ctx.Check(Str(e, "message").Length > 0, "the rejection has a message");
+            e = Json(await IpcGame("Emptor.GetCheapestPerWorld", JsonSerializer.Serialize(new { itemId = LgMap, region = "Atlantis", perWorld = 3, refresh = true })));
+            ctx.Equal("rejected", Str(e, "state"), "an unknown region is rejected");
+        });
+
         yield return T(A, "GetCities in LootGoblin's shape", TestKind.Offline, async ctx =>
         {
             var arr = Json(await Game(() => Plugin.PluginInterface.GetIpcSubscriber<string>("Emptor.GetCities").InvokeFunc()));
@@ -1005,6 +1017,71 @@ public static class GameSelfTests
                 ctx.Note($"{scope} ({location}): {price.GetInt64():N0} gil on {where}{age}");
             }
         }, 150);
+
+        yield return T(A, "GetCheapestPerWorld in LootGoblin's shape, home region and Oceania", TestKind.Online, async ctx =>
+        {
+            await RequireLoggedIn(ctx);
+            var home = await Game(() => Worlds.HomeWorld()!);
+            foreach (var region in new[] { home.RegionName, "Oceania" }.Distinct())
+            {
+                var regionId = RegionRules.IdOf(region);
+                var body = JsonSerializer.Serialize(new { itemId = LgMap, region, perWorld = 3, refresh = true });
+                JsonElement e = default;
+                // LootGoblin's budget: the same request every second for up to 20 s.
+                var ready = await ctx.WaitUntil(async () =>
+                {
+                    e = Json(await IpcGame("Emptor.GetCheapestPerWorld", body));
+                    ctx.Equal(JsonValueKind.Object, e.ValueKind, $"{region}: root");
+                    return Str(e, "state") != "pending";
+                }, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(1));
+                ctx.Check(ready, $"{region}: ready within 20 s");
+                if (Str(e, "state") == "rejected")
+                {
+                    var down = UniversalisOutage();
+                    ctx.Check(down is not null, $"{region}: {Str(e, "message")} (Universalis answered OK: an outage is the only excuse)");
+                    ctx.Warn($"{region}: {down}, listing checks didn't run.");
+                    continue;
+                }
+                ctx.Equal("ready", Str(e, "state"), $"{region}: state");
+                ctx.Equal(region, Str(e, "region"), $"{region}: region");
+                ctx.Check(e.TryGetProperty("itemId", out var item) && item.TryGetUInt32(out var itemId) && itemId == LgMap, $"{region}: itemId");
+                ctx.Check(e.TryGetProperty("fetchedUnixMs", out var f) && f.TryGetInt64(out var ms)
+                    && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ms < 15 * 60_000, $"{region}: fetchedUnixMs is recent");
+                ctx.Check(e.TryGetProperty("worlds", out var worlds) && worlds.ValueKind == JsonValueKind.Array, $"{region}: worlds");
+                if (e.TryGetProperty("warnings", out var warnings))
+                    ctx.Warn($"{region}: {warnings}");
+                var count = 0;
+                var cheapest = (World: string.Empty, Gil: long.MaxValue);
+                foreach (var w in worlds.EnumerateArray())
+                {
+                    count++;
+                    LgString(ctx, w, "world", $"{region} world");
+                    var known = w.TryGetProperty("worldId", out var wid) && wid.TryGetUInt32(out var id) ? await Game(() => Worlds.ById(id)) : null;
+                    ctx.Check(known is not null && known.RegionId == regionId && known.Name == Str(w, "world"), $"{region}: {Str(w, "world")} is a world of {region}");
+                    ctx.Check(w.TryGetProperty("listings", out var ls) && ls.ValueKind == JsonValueKind.Array && ls.GetArrayLength() is >= 1 and <= 3,
+                        $"{region}: {Str(w, "world")} has 1 to 3 listings");
+                    long last = 0;
+                    foreach (var l in ls.EnumerateArray())
+                    {
+                        var price = l.TryGetProperty("unitPrice", out var p) && p.TryGetInt64(out var pv) ? pv : 0;
+                        var qty = l.TryGetProperty("quantity", out var q) && q.TryGetInt32(out var qv) ? qv : 0;
+                        var gil = l.TryGetProperty("gilWithTax", out var g) && g.TryGetInt64(out var gv) ? gv : 0;
+                        ctx.Check(price > 0 && qty > 0, $"{region}: {Str(w, "world")}: price and quantity");
+                        ctx.Check(price >= last, $"{region}: {Str(w, "world")}: cheapest first");
+                        ctx.Check(gil >= price * qty && gil <= price * qty * 3 / 2, $"{region}: {Str(w, "world")}: gilWithTax {gil} for {price} x {qty}");
+                        ctx.Check(l.TryGetProperty("hq", out var hq) && hq.ValueKind is JsonValueKind.True or JsonValueKind.False, $"{region}: hq is a boolean");
+                        ctx.Check(l.TryGetProperty("lastReviewUnixMs", out var r) && r.TryGetInt64(out var rv) && rv > 1_000_000_000_000, $"{region}: lastReviewUnixMs");
+                        last = price;
+                        if (gil < cheapest.Gil)
+                            cheapest = (Str(w, "world"), gil);
+                    }
+                }
+                if (count == 0)
+                    ctx.Warn($"{region}: no listings of the map on any world.");
+                else
+                    ctx.Note($"{region}: {count} world(s); cheapest {cheapest.Gil:N0} gil with tax on {cheapest.World}");
+            }
+        }, 60);
     }
 
     /// <summary>

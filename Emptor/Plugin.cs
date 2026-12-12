@@ -42,6 +42,7 @@ public sealed class Plugin : IDalamudPlugin
     internal BehaviorRecorder Recorder { get; }
     internal Pricing.PriceService Prices { get; }
     internal Pricing.ListingService Listings { get; }
+    internal Pricing.CheapestListingsService Cheapest { get; }
     internal TripPlanningService TripPlanner { get; }
     internal TripRunner Trips { get; }
     internal Testing.SelfTestRunner SelfTests { get; } = new()
@@ -89,7 +90,8 @@ public sealed class Plugin : IDalamudPlugin
         Listings = new Pricing.ListingService();
         TripPlanner = new TripPlanningService(Listings);
         Trips = new TripRunner(Orders, TripPlanner, Listings);
-        ipc = new EmptorIpc(Orders, Runner, Prices, TripPlanner, Trips);
+        Cheapest = new Pricing.CheapestListingsService();
+        ipc = new EmptorIpc(Orders, Runner, Prices, TripPlanner, Trips, Cheapest);
         SelfTests.Work = new Testing.PluginTestWork(Orders, Trips);
 
         configWindow = new ConfigWindow(this);
@@ -145,6 +147,7 @@ public sealed class Plugin : IDalamudPlugin
         Recorder.Dispose();
         Prices.Dispose();
         Listings.Dispose();
+        Cheapest.Dispose();
         configWindow.Dispose();
 
         ECommonsMain.Dispose();

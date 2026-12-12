@@ -365,6 +365,7 @@ internal static class IpcDocTests
         var legItems = Regex.Matches(plan, "`(\\w+)`").Select(m => m.Groups[1].Value).Intersect(IpcShapes.Of("Emptor.GetTrip").Select(f => f.Name));
         yield return Doc("Emptor.SubmitTrip", trip, legItems);
         yield return Doc("Emptor.GetTrip", trip, legItems);
+        yield return Doc("Emptor.GetCheapestPerWorld", Between(text, "### Cheapest listings per world", "## Status"));
     }
 
     /// <summary>Words in backticks that are not Emptor names: Dalamud's own types, JSON literals.</summary>

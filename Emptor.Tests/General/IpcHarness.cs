@@ -125,19 +125,11 @@ internal static class IpcHarness
         lock (InstallGate)
         {
             if (installed)
-                return;
-            var byId = new Dictionary<uint, WorldInfo>();
-            var byName = new Dictionary<string, WorldInfo>(StringComparer.OrdinalIgnoreCase);
-            foreach (var w in WorldTable)
             {
-                var info = new WorldInfo(w.Id, w.Name, w.Dc, w.Region, RegionName[w.Region], w.IsPublic);
-                byId[w.Id] = info;
-                if (w.IsPublic)
-                    byName[w.Name] = info;
+                InstallTables();
+                return;
             }
-            typeof(Worlds).GetField("byName", Any)!.SetValue(null, byName);
-            typeof(Worlds).GetField("byId", Any)!.SetValue(null, byId);
-            typeof(ItemResolver).GetProperty("OfflineSheet", Any)!.SetValue(null, ItemTable.ToList());
+            InstallTables();
 
             SetService("Log", typeof(IPluginLog), (_, _) => null);
             SetService("Framework", typeof(IFramework), (_, _) => null);
@@ -174,6 +166,26 @@ internal static class IpcHarness
             typeof(Plugin).GetProperty("Instance", Any)!.SetValue(null, plugin);
             installed = true;
         }
+    }
+
+    /// <summary>
+    /// The World and Item tables. Set on every install call: the game-data tests clear the plugin's world
+    /// cache when they finish, so a table set once would be gone for IPC tests that run after them.
+    /// </summary>
+    private static void InstallTables()
+    {
+        var byId = new Dictionary<uint, WorldInfo>();
+        var byName = new Dictionary<string, WorldInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in WorldTable)
+        {
+            var info = new WorldInfo(w.Id, w.Name, w.Dc, w.Region, RegionName[w.Region], w.IsPublic);
+            byId[w.Id] = info;
+            if (w.IsPublic)
+                byName[w.Name] = info;
+        }
+        typeof(Worlds).GetField("byName", Any)!.SetValue(null, byName);
+        typeof(Worlds).GetField("byId", Any)!.SetValue(null, byId);
+        typeof(ItemResolver).GetProperty("OfflineSheet", Any)!.SetValue(null, ItemTable.ToList());
     }
 
     private static void SetService(string property, Type iface, Func<MethodInfo, object?[], object?> handler)
@@ -259,7 +271,8 @@ internal static class IpcHarness
         }
     }
 
-    public static Env NewEnv()
+    /// <param name="cheapest">The listings source for GetCheapestPerWorld; by default one that never fetches (stays pending).</param>
+    public static Env NewEnv(CheapestListingsService? cheapest = null)
     {
         Install();
         gates = new Dictionary<string, IpcGate>();
@@ -273,10 +286,20 @@ internal static class IpcHarness
 #else
         var planner = (TripPlanningService)RuntimeHelpers.GetUninitializedObject(typeof(TripPlanningService));
         var trips = new TripRunner(queue, planner, (ListingService)RuntimeHelpers.GetUninitializedObject(typeof(ListingService)));
-        var ipc = new EmptorIpc(queue, runner, prices, planner, trips);
+        var ipc = new EmptorIpc(queue, runner, prices, planner, trips, cheapest ?? OfflineCheapest());
 #endif
         return new Env { Ipc = ipc, Queue = queue, Runner = runner, Prices = prices, Gates = gates };
     }
+
+#if !EMPTOR_V5
+    private static CheapestListingsService OfflineCheapest()
+    {
+        var svc = new CheapestListingsService();
+        var listings = typeof(CheapestListingsService).GetField("listings", Any)!.GetValue(svc)!;
+        ((CancellationTokenSource)typeof(ListingService).GetField("cts", Any)!.GetValue(listings)!).Cancel();
+        return svc;
+    }
+#endif
 
     private static ItemPrices FixturePrices(uint id, PriceScope scope, string display)
     {

@@ -123,7 +123,7 @@ internal static class GameDataHarness
 
     internal sealed class Scope : IDisposable
     {
-        private readonly object? oldData, oldLog, oldObjects;
+        private readonly object? oldData, oldLog, oldObjects, oldSheet;
         private readonly FakeData? data;
         private readonly FakeObjects objects;
         private readonly FakeLog log;
@@ -133,10 +133,13 @@ internal static class GameDataHarness
             oldData = PluginProp("DataManager").GetValue(null);
             oldLog = PluginProp("Log").GetValue(null);
             oldObjects = PluginProp("ObjectTable").GetValue(null);
+            oldSheet = OfflineSheet.GetValue(null);
             if (lumina is not null)
             {
                 data = new FakeData { Lumina = lumina, Language = language };
                 PluginProp("DataManager").SetValue(null, data);
+                // The IPC harness's fixture item table would answer in place of the sheet.
+                OfflineSheet.SetValue(null, null);
             }
             var ot = DispatchProxy.Create<IObjectTable, FakeObjects>();
             objects = (FakeObjects)(object)ot;
@@ -180,9 +183,14 @@ internal static class GameDataHarness
             PluginProp("DataManager").SetValue(null, oldData);
             PluginProp("Log").SetValue(null, oldLog);
             PluginProp("ObjectTable").SetValue(null, oldObjects);
+            OfflineSheet.SetValue(null, oldSheet);
             ClearCaches();
         }
     }
+
+    private static readonly PropertyInfo OfflineSheet
+        = typeof(Emptor.GameData.ItemResolver).GetProperty("OfflineSheet", BindingFlags.NonPublic | BindingFlags.Static)
+          ?? throw new InvalidOperationException("ItemResolver.OfflineSheet not found");
 
     // A concrete class, not a DispatchProxy: the proxy can't emit GetExcelSheet<T>'s recursive constraint.
     public sealed class FakeData : IDataManager

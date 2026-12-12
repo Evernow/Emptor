@@ -65,7 +65,7 @@ public enum StopReason
 /// <summary>The IPC contract version this build implements.</summary>
 public static class EmptorApi
 {
-    public const int Current = 6;
+    public const int Current = 7;
 }
 
 /// <summary>One line of a buy request (from the config window or the IPC API).</summary>
