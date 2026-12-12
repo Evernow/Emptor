@@ -32,6 +32,7 @@ public sealed partial class EmptorIpc : IDisposable
     //     The v5 calls keep their v5 reply shapes and texts; IsBusy also covers trips, and outcomes
     //     include the buying fixes: board walker, Limit overshoot, unique items, the "can't equip"
     //     tick, and closing a purchase dialog Emptor can't answer.
+    // v7: Emptor.GetCheapestPerWorld (each world's cheapest listings across a region). No other call changed.
     public const int Version = EmptorApi.Current;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -55,12 +56,13 @@ public sealed partial class EmptorIpc : IDisposable
     private readonly ICallGateProvider<string, object?> orderCompleted;
 
     public EmptorIpc(OrderQueue queue, MarketBuyRunner runner, PriceService prices,
-        TripPlanningService tripPlanner, TripRunner trips)
+        TripPlanningService tripPlanner, TripRunner trips, CheapestListingsService cheapest)
     {
         this.queue = queue;
         this.prices = prices;
         this.tripPlanner = tripPlanner;
         this.trips = trips;
+        this.cheapest = cheapest;
 
         var pi = Plugin.PluginInterface;
         apiVersion = pi.GetIpcProvider<int>("Emptor.ApiVersion");
@@ -84,6 +86,7 @@ public sealed partial class EmptorIpc : IDisposable
 
         runner.OrderFinished += OnOrderFinished;
         RegisterTrips();
+        RegisterCheapest();
     }
 
     public void Dispose()
@@ -97,6 +100,7 @@ public sealed partial class EmptorIpc : IDisposable
         getOrder.UnregisterFunc();
         cancelOrder.UnregisterFunc();
         UnregisterTrips();
+        UnregisterCheapest();
     }
 
     private void OnOrderFinished(BuyOrder order)

@@ -40,6 +40,7 @@ internal static class IpcShapes
         ["Emptor.EstimateTrip"] = new[] { "ToEstimateReply", "PlanAndReply", "TripRejected" },
         ["Emptor.SubmitTrip"] = new[] { "ToTripDto", "TripRejected" },
         ["Emptor.GetTrip"] = new[] { "ToTripDto", "TripRejected" },
+        ["Emptor.GetCheapestPerWorld"] = new[] { "CheapestPerWorld", "GetCheapestPerWorld", "TripRejected" },
     };
 
     /// <summary>The keys a call's reply object can have at its top level.</summary>

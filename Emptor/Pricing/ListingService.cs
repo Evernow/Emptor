@@ -16,6 +16,7 @@ public sealed class MergedListings
     public double? SaleVelocity { get; init; }
     public double? NqSaleVelocity { get; init; }
     public double? HqSaleVelocity { get; init; }
+    /// <summary>When Universalis answered: the oldest of the merged locations' fetches.</summary>
     public DateTimeOffset FetchedUtc { get; init; }
 }
 
@@ -37,7 +38,7 @@ public sealed class ListingService : IDisposable
 
     private readonly UniversalisClient client;
     private readonly bool ownsClient;
-    private readonly ConcurrentDictionary<(string Region, uint Item), (DateTimeOffset Expiry, ItemListings? Data)> cache = new();
+    private readonly ConcurrentDictionary<(string Region, uint Item), (DateTimeOffset Expiry, ItemListings? Data, DateTimeOffset Fetched)> cache = new();
     private readonly ConcurrentDictionary<string, Task> inflight = new();
     private readonly CancellationTokenSource cts = new();
     private readonly SemaphoreSlim oneAtATime = new(1, 1);
@@ -60,8 +61,11 @@ public sealed class ListingService : IDisposable
     /// Ready items, items still being fetched, and items Universalis failed on.
     /// Starts any missing fetches. <paramref name="regions"/> are Universalis
     /// location names ("North-America", …) or DC / world names.
+    /// With <paramref name="refreshOlderThan"/>, <paramref name="refresh"/> refetches only answers
+    /// at least that old, so a caller can poll with the same refresh request without refetching forever.
     /// </summary>
-    public ListingLookup Get(IReadOnlyCollection<uint> itemIds, IReadOnlyCollection<string> regions, bool refresh = false)
+    public ListingLookup Get(IReadOnlyCollection<uint> itemIds, IReadOnlyCollection<string> regions, bool refresh = false,
+        TimeSpan? refreshOlderThan = null)
     {
         var ready = new Dictionary<uint, MergedListings>();
         var pending = new List<uint>();
@@ -74,9 +78,11 @@ public sealed class ListingService : IDisposable
             foreach (var id in itemIds.Distinct())
             {
                 var key = (region, id);
-                if (refresh || !cache.TryGetValue(key, out var hit) || hit.Expiry <= now)
+                var cached = cache.TryGetValue(key, out var hit);
+                var force = refresh && (refreshOlderThan is not { } age || !cached || now - hit.Fetched >= age);
+                if (force || !cached || hit.Expiry <= now)
                 {
-                    if (refresh)
+                    if (force)
                         cache.TryRemove(key, out _);
                     toFetch.Add(id);
                 }
@@ -92,6 +98,7 @@ public sealed class ListingService : IDisposable
         foreach (var id in itemIds.Distinct())
         {
             var parts = new List<ItemListings>();
+            var fetched = now;
             var waiting = false;
             var anyFailed = false;
             foreach (var region in regions)
@@ -100,6 +107,7 @@ public sealed class ListingService : IDisposable
                 {
                     if (hit.Data is null) anyFailed = true;
                     else parts.Add(hit.Data);
+                    if (hit.Data is not null && hit.Fetched < fetched) fetched = hit.Fetched;
                 }
                 else
                 {
@@ -118,7 +126,7 @@ public sealed class ListingService : IDisposable
                     SaleVelocity = parts.Select(p => p.SaleVelocity).Where(v => v is not null).Sum(),
                     NqSaleVelocity = parts.Select(p => p.NqSaleVelocity).Where(v => v is not null).Sum(),
                     HqSaleVelocity = parts.Select(p => p.HqSaleVelocity).Where(v => v is not null).Sum(),
-                    FetchedUtc = now,
+                    FetchedUtc = fetched,
                 };
             }
         }
@@ -154,10 +162,10 @@ public sealed class ListingService : IDisposable
                 foreach (var id in ids)
                 {
                     if (data is null)
-                        cache[(region, id)] = (now.Add(FailureTtl), null);
+                        cache[(region, id)] = (now.Add(FailureTtl), null, now);
                     else
                         cache[(region, id)] = (now.Add(CacheTtl),
-                            data.TryGetValue(id, out var il) ? il : new ItemListings { ItemId = id });
+                            data.TryGetValue(id, out var il) ? il : new ItemListings { ItemId = id }, now);
                 }
                 // Be gentle with Universalis between batches.
                 await Task.Delay(150, cts.Token).ConfigureAwait(false);

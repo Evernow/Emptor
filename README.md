@@ -190,7 +190,7 @@ Prefix `Emptor.`. All payloads are JSON strings. Job-based: submit, then poll.
 
 | Gate | Signature | Purpose |
 |---|---|---|
-| `Emptor.ApiVersion` | `Func<int>` | currently `6` |
+| `Emptor.ApiVersion` | `Func<int>` | currently `7` |
 | `Emptor.IsBusy` | `Func<bool>` | an order or a trip is running |
 | `Emptor.GetCities` | `Func<string>` | JSON array of `{key, display, route}` — valid `city` values |
 | `Emptor.GetReachableWorlds` | `Func<string>` | JSON: home/current world, region, and every DC + world the character can travel to |
@@ -199,6 +199,7 @@ Prefix `Emptor.`. All payloads are JSON strings. Job-based: submit, then poll.
 | `Emptor.CancelOrder` | `Func<string,bool>` | request stop |
 | `Emptor.OrderCompleted` | `Action<string>` | fires with the orderId on a terminal state |
 | `Emptor.LookupPrices` | `Func<string,string>` | Universalis price lookup — no Market Board needed (see [Prices](#prices)) |
+| `Emptor.GetCheapestPerWorld` | `Func<string,string>` | each world's cheapest listings of one item across a region (see [Cheapest listings per world](#cheapest-listings-per-world)) |
 | `Emptor.ParseList` | `Func<string,string>` | pasted list text (or `{"text": "…"}`) → parsed items, sections, unresolved lines |
 | `Emptor.PlanTrip` | `Func<string,string>` | trip request JSON → plan JSON, or `{"state":"pending"}` while prices load (call again) |
 | `Emptor.EstimateTrip` | `Func<string,string>` | same input as `PlanTrip` (or `{"planId": "…"}`) → just the cost and time estimate; nothing is bought |
@@ -214,6 +215,8 @@ shapes and texts. `ApiVersion` now returns `6`, `IsBusy` is also `true` while a
 trip runs, and orders get the buying fixes above: the board walker, the
 corrected `limit` overshoot, unique items (`UniqueHeld`), the "can't equip"
 tick, and closing a purchase dialog Emptor can't answer.
+
+**v7** adds `Emptor.GetCheapestPerWorld`; nothing else changed.
 
 ### Request
 
@@ -629,6 +632,53 @@ scope) · `Not logged in.` (`reachable`/omitted scope with no character). A
 per-**item** `error` means just that item resolved but has no data: `Universalis
 unavailable.` (every HTTP call failed — retry) or `No market data for this item at
 that scope.` `LookupPrices` never throws.
+
+### Cheapest listings per world
+
+`Emptor.GetCheapestPerWorld` (v7) returns each world's cheapest few listings of
+one item across a region, from Universalis.
+
+```json
+{ "itemId": 17836, "region": "North-America", "perWorld": 3, "refresh": true }
+```
+
+- `itemId` (or `itemName`, the exact name): the item.
+- `region`: `North-America`, `Europe`, `Japan` or `Oceania`. Omitted → the region
+  of the world you are on.
+- `perWorld`: how many listings per world, 1 to 20. Omitted → 3.
+- `refresh`: refetch unless the data is under 30 seconds old, so you can keep
+  sending the same request while you poll.
+
+While Universalis answers, the reply is `{"state":"pending"}`; call again in about
+a second.
+
+```json
+{
+  "state": "ready",
+  "itemId": 17836,
+  "region": "North-America",
+  "fetchedUnixMs": 1787900000000,
+  "worlds": [
+    { "world": "Adamantoise", "worldId": 73,
+      "listings": [
+        { "unitPrice": 54999, "quantity": 1, "hq": false, "gilWithTax": 57748, "lastReviewUnixMs": 1787890000000 }
+      ] }
+  ]
+}
+```
+
+`worlds` holds only worlds with listings, cheapest world first. Each world's
+`listings` are its cheapest by `unitPrice`. `gilWithTax` is what buying the whole
+listing costs with the market tax from Settings (rounded down, like the game).
+`fetchedUnixMs` is when Universalis answered. Emptor asks Universalis once per
+data centre for its 500 cheapest listings. If some data centres don't answer, the
+reply leaves their worlds out and `warnings` says which.
+
+**Errors** are `{"state":"rejected","message":"…"}`: `Invalid request JSON: …` ·
+`Request had no itemId.` · `Could not resolve item '…'.` · `Item … is not
+marketable.` · `perWorld must be 1 to 20.` · `Unknown region '…'.` · `Not logged
+in: name a region.` · `Universalis had no answer for …` (every data centre
+failed; try again in a minute). `GetCheapestPerWorld` never throws.
 
 ## Status
 
