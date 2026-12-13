@@ -840,7 +840,7 @@ public static class PureSelfTests
                 ctx.Check(all.Any(t => t.Id == id), $"{id} is a test");
             var off = new List<string> { LongTests.Tour };
             var run = LongTests.ForRun(all, off);
-            ctx.Equal(all.Count, run.Count, "turned-off tests stay in the run list");
+            ctx.Equal(all.Count(t => !LongTests.OnRequest.Contains(t.Id)), run.Count, "turned-off tests stay in the run list (on-request tests never join it)");
             ctx.Check(!LongTests.TourRuns(true, off), "with the tour off, the tour doesn't run");
             ctx.Check(LongTests.TourRuns(true, new List<string>()), "by default it does");
             ctx.Check(run.Any(t => t.Id == "In game/Board checks without the tour"), "the unique-item and LootGoblin checks run on their own");

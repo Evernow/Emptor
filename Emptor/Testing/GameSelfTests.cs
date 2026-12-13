@@ -1400,6 +1400,121 @@ public static class GameSelfTests
             ctx.Check(note is not null && trip.Plan?.Warnings.Contains(note) == true, $"plan warnings carry \"{note}\"");
             ctx.Equal(0, trip.Items.Values.Where(i => i.ItemId == unique).Sum(i => i.Bought), $"{uname}: bought");
         }, 1140, alsoMoves: true);
+
+        yield return T(A, "Congested world: skip it and buy elsewhere", TestKind.SpendsGil, async ctx =>
+        {
+            await RequireLoggedIn(ctx);
+            if (!Config.SelfTestAllowMoves) ctx.Skip("The test changes worlds: allow tests that move your character.");
+            if (await Game(() => Plugin.Instance.Orders.IsBusy || Plugin.Instance.Trips.IsBusy)) ctx.Skip("Something is already running.");
+            var name = Config.SelfTestCongestedWorld;
+            if (string.IsNullOrWhiteSpace(name))
+                ctx.Skip("Type a world that is congested right now (greyed out in the World Visit list) in \"Congested world to test\".");
+            var (target, startWorld, reach) = await Game(() =>
+            {
+                var w = Worlds.Resolve(name);
+                return (w, Worlds.CurrentWorld()!.Id, w is not null && w.IsPublic && Worlds.IsReachable(w));
+            });
+            if (target is null) ctx.Skip($"\"{name}\" isn't a world.");
+            if (!reach) ctx.Skip($"{target!.Name} isn't a public world your character can travel to.");
+            if (target!.Id == startWorld) ctx.Skip($"You're on {target.Name}: stand on another world to test visiting it.");
+
+            // One cheap sample unit: phase 1 never buys it when the world refuses; phase 2 buys it elsewhere.
+            var cap = Config.SelfTestSpendCap;
+            var ids = await SampleIds(ctx);
+            var probe = new TripRequest { SubtractInventory = false };
+            var regions = await Game(() => TripPlanningService.RegionsFor(probe));
+            var pick = (await Listings(ctx, ids, regions)).Where(l => !l.Hq && l.UnitPrice * 1.1 <= cap)
+                .OrderBy(AgeBucket).ThenBy(l => l.UnitPrice).FirstOrDefault();
+            if (pick is null) ctx.Skip($"No sample item has a listing under {cap:N0} gil in {string.Join(", ", regions)}.");
+            var item = pick!.ItemId;
+            var itemName = await Game(() => ItemResolver.GetName(item));
+            ctx.Note($"Item: 1x {itemName}, up to {cap:N0} gil.");
+
+            // Phase 1: an order pinned to the congested world.
+            await Game(() => WorldCongestion.Forget(target.Id));
+            var asked = DateTime.UtcNow;
+            var order = await Game(() => Plugin.Instance.Orders.Submit(new BuyRequest
+            {
+                ClientRequestId = "selftest-congestion",
+                TotalGilBudget = cap,
+                World = target.Name,
+                CheapestBoard = true,
+                Items = { new BuyRequestItem { ItemId = item, Quantity = 1, MaxUnitPrice = cap, Overshoot = OvershootPolicy.Skip } },
+            }, fromUi: false));
+            if (!await ctx.WaitUntil(() => Task.FromResult(order.IsTerminal), TimeSpan.FromMinutes(4), TimeSpan.FromMilliseconds(250)))
+            {
+                await Game(() => Plugin.Instance.Orders.Cancel(order.OrderId));
+                ctx.Check(false, $"the order to {target.Name} didn't finish in 4 minutes (cancelled it)");
+                return;
+            }
+            var ended = DateTime.UtcNow;
+            ctx.Note($"Order to {target.Name}: {order.State}, {order.Shown}");
+            ctx.Spent(order.TotalGilSpent);
+            var refused = await Game(() => WorldCongestion.LastSeenUtc) > asked;
+            if (!refused)
+            {
+                ctx.Warn($"{target.Name} wasn't congested: the game never refused the visit, so the refusal and fallback checks didn't run.");
+                ctx.Check(order.TotalGilSpent <= cap, SpentText(order.TotalGilSpent, cap));
+                var home = await Game(() => Worlds.ById(startWorld)!.Name);
+                if (await Game(() => Worlds.CurrentWorld()?.Id ?? 0) != startWorld && await Game(() => Lifestream.ChangeWorld(home)))
+                    await ctx.WaitUntil(() => Game(() => Worlds.CurrentWorld()?.Id == startWorld && !GameState.IsBetweenAreas && !Lifestream.IsBusy()),
+                        TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(1));
+                ctx.Equal(startWorld, await Game(() => Worlds.CurrentWorld()?.Id ?? 0), "back on the start world");
+                return;
+            }
+            else
+            {
+                ctx.Equal(OrderState.Failed, order.State, "the order to the congested world fails");
+                var expect = MarketBuyRunner.CongestedText(target.Name, recent: false);
+                ctx.Check(order.Shown.Contains(expect, StringComparison.Ordinal) || order.Message.Contains(expect, StringComparison.Ordinal),
+                    $"the order says \"{expect}\" (it says \"{order.Shown}\")");
+                ctx.Equal(startWorld, await Game(() => Worlds.CurrentWorld()?.Id ?? 0), "still on the start world");
+                var clear = await ctx.WaitUntil(() => Game(() => !Lifestream.IsBusy()
+                        && !GameState.IsAddonReady("WorldTravelSelect") && !GameState.IsAddonReady("SelectYesno")
+                        && !GameState.IsAddonReady("SelectOk") && GameState.GetTeleportBlock() is null),
+                    TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(100));
+                var state = await Game(() => $"Lifestream busy={Lifestream.IsBusy()}, World Visit open={GameState.IsAddonReady("WorldTravelSelect")}, "
+                                              + $"Yes/No open={GameState.IsAddonReady("SelectYesno")}, block={GameState.GetTeleportBlock() ?? "none"}");
+                ctx.Check(clear, $"within 3 s of the refusal: Lifestream stopped, World Visit window and dialogs closed, free to teleport ({state})");
+                ctx.Note($"Cleared {(DateTime.UtcNow - ended).TotalSeconds:0.0} s after the order ended ({state}).");
+                ctx.Check(await Game(() => WorldCongestion.IsAvoided(target.Id, DateTime.UtcNow)), $"{target.Name} is skipped for the next hour");
+                ctx.Check(await Game(() => TripPlanningService.OptionsFor(new TripRequest()).ExcludedWorldIds.Contains(target.Id)),
+                    $"trip plans leave {target.Name} out");
+            }
+
+            // Phase 2: the same unit as a trip; the planner must not send it to the skipped world.
+            var req = new TripRequest
+            {
+                ClientRequestId = "selftest-congestion",
+                Preset = TripPreset.Cheapest,
+                MaxStops = 1,
+                SubtractInventory = false,
+                TotalGilBudget = cap,
+                EndLocation = TripEndLocation.StartLocation,
+                Items = { new TripRequestItem { ItemId = item, Quantity = 1, MaxUnitPrice = cap, Quality = QualityFilter.NqOnly, Overshoot = OvershootPolicy.Skip } },
+            };
+            var gilBefore = await Game(() => GameState.GetGil());
+            var trip = await Game(() => Plugin.Instance.Trips.Submit(req, null, fromUi: false));
+            if (!await ctx.WaitUntil(() => Task.FromResult(trip.IsTerminal), TimeSpan.FromMinutes(12), TimeSpan.FromSeconds(1)))
+            {
+                await Game(() => Plugin.Instance.Trips.Cancel(trip.TripId));
+                ctx.Check(false, "the fallback trip didn't finish in 12 minutes (cancelled it)");
+            }
+            var stops = trip.Plan?.Legs.Select(l => l.World.Name).ToList() ?? new List<string>();
+            ctx.Note($"Fallback trip: {trip.State}, {trip.Message}; stops: {TestContext.Names(stops)}.");
+            ctx.Spent(trip.TotalGilSpent);
+            ctx.Check(trip.Plan?.Legs.All(l => l.World.Id != target.Id) ?? true, $"the fallback trip doesn't plan {target.Name}");
+            ctx.Equal(TripState.Completed, trip.State, $"fallback trip state ({trip.Message})");
+            var bought = trip.Items.Values.Sum(i => i.Bought);
+            if (bought == 0)
+                ctx.Warn($"The fallback trip bought nothing ({trip.Message}): no listing within {cap:N0} gil was left.");
+            ctx.Check(order.TotalGilSpent + trip.TotalGilSpent <= cap, SpentText(order.TotalGilSpent + trip.TotalGilSpent, cap));
+            ctx.Equal(startWorld, await Game(() => Worlds.CurrentWorld()?.Id ?? 0), "back on the start world");
+            CheckGil(ctx, gilBefore, await Game(() => GameState.GetGil()), trip.TotalGilSpent, "the fallback trip", travelFees: true);
+        }, 1080, "Runs only when ticked in Choose tests. Sends a one-item order to the world in \"Congested world to test\" (one "
+                  + "turning visitors away right now): the game's refusal must stop Lifestream, close the World Visit window, fail the "
+                  + "order as congested and skip the world for an hour. Then a one-item trip buys the item elsewhere and returns.",
+            alsoMoves: true);
     }
 
     // ---- board tour and the buys it runs ---------------------------------------------------

@@ -97,6 +97,8 @@ public sealed class TripPlanningService
         foreach (var name in (r.ExcludeWorlds ?? new List<string>()).Concat(Config.ExcludedWorlds))
             if (Worlds.Resolve(name) is { } w)
                 o.ExcludedWorldIds.Add(w.Id);
+        foreach (var id in WorldCongestion.Avoided(DateTime.UtcNow))
+            o.ExcludedWorldIds.Add(id);
         o.Now = DateTimeOffset.UtcNow;
         o.Timings = LearnedTimings.Current();
         return o;

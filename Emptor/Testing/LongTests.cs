@@ -17,6 +17,11 @@ public static class LongTests
 
     public const string OffReason = "turned off in Long tests";
 
+    /// <summary>Needs a world that is congested right now: never in "Run all allowed", only ticked and run on its own.</summary>
+    public const string Congestion = "Spends gil/Congested world: skip it and buy elsewhere";
+
+    public static readonly IReadOnlySet<string> OnRequest = new HashSet<string> { Congestion };
+
     /// <summary>
     /// Measured in run f762b7 (2026-12-05), the tour plus an estimated 75 s for its gateway rides; shown until a
     /// run saves its own time.
@@ -42,7 +47,7 @@ public static class LongTests
 
     /// <summary>The run list: turned-off long tests stay in it, but only to report themselves skipped.</summary>
     public static List<SelfTest> ForRun(IEnumerable<SelfTest> allowed, ICollection<string> off)
-        => allowed.Select(t => off.Contains(t.Id) ? TurnedOff(t) : t).ToList();
+        => allowed.Where(t => !OnRequest.Contains(t.Id)).Select(t => off.Contains(t.Id) ? TurnedOff(t) : t).ToList();
 
     public static SelfTest TurnedOff(SelfTest t) => t.SkippedFor(OffReason);
 

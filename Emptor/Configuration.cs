@@ -169,6 +169,9 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool SelfTestAllowMoves { get; set; }
 
+    /// <summary>The world the congestion self-test tries to visit (one turning visitors away right now).</summary>
+    public string SelfTestCongestedWorld { get; set; } = string.Empty;
+
     /// <summary>Long self-tests left out of "Run all allowed" (test ids). Starts empty: everything runs.</summary>
     [Newtonsoft.Json.JsonProperty(ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace)]
     public List<string> SelfTestLongOff { get; set; } = new();
