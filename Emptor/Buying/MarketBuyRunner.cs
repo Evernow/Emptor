@@ -140,6 +140,7 @@ public sealed class MarketBuyRunner : IDisposable
 
     // learned timings
     private DateTime hopStartUtc;
+    private DateTime travelAskedUtc;
     private uint hopStartRegion;
     private DateTime boardTravelStartUtc;
     private string? boardTravelKind;
@@ -546,6 +547,11 @@ public sealed class MarketBuyRunner : IDisposable
                     FailOrder($"Lifestream can't currently travel to {target.Name} (world full, or a new-character restriction).");
                     return;
                 }
+                if (WorldCongestion.IsAvoided(target.Id, DateTime.UtcNow))
+                {
+                    FailOrder(CongestedText(target.Name, recent: true));
+                    return;
+                }
 
                 if (!TravelCanFire(out var whHard, out var whBlock))
                 {
@@ -571,6 +577,7 @@ public sealed class MarketBuyRunner : IDisposable
                 targetWorldId = target.Id;
                 worldTravelStartWorld = cur?.Id ?? 0;
                 hopStartUtc = DateTime.UtcNow;
+                travelAskedUtc = hopStartUtc;
                 hopStartRegion = cur?.RegionId ?? 0;
                 worldTravelLastSignalUtc = DateTime.UtcNow;
                 travelArrivedUtc = default;
@@ -690,6 +697,18 @@ public sealed class MarketBuyRunner : IDisposable
                     return;
                 }
                 travelArrivedUtc = default;
+
+                // Lifestream retries a refused visit forever; the refusal is the game's congestion message.
+                if (WorldCongestion.LastSeenUtc > travelAskedUtc && nowWorld == worldTravelStartWorld)
+                {
+                    Lifestream.Abort();
+                    MarketBoardUi.CloseWorldVisit();
+                    var name = Worlds.ById(targetWorldId)?.Name ?? "The target world";
+                    WorldCongestion.Refused(targetWorldId, DateTime.UtcNow);
+                    Diag($"World travel: {name} refused the visit (congestion). {Snap()}");
+                    FailOrder(CongestedText(name, recent: false));
+                    return;
+                }
 
                 var inTransit = nowWorld != worldTravelStartWorld || GameState.IsBetweenAreas;
                 if (Lifestream.IsBusy() || inTransit)
@@ -2047,6 +2066,12 @@ public sealed class MarketBuyRunner : IDisposable
     }
 
     private void FailOrder(string message, string? reply = null) => FinishOrder(OrderState.Failed, message, reply);
+
+    /// <summary>Why an order didn't visit a congested world.</summary>
+    public static string CongestedText(string world, bool recent)
+        => recent
+            ? $"{world} turned visitors away for congestion in the last {(int)WorldCongestion.Remember.TotalMinutes} min; not trying again yet."
+            : $"{world} is congested and isn't taking visitors right now.";
 
     private void Cleanup()
     {

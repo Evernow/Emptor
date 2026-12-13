@@ -108,6 +108,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw += windowSystem.Draw;
         PluginInterface.UiBuilder.OpenConfigUi += OpenMainUi;
         PluginInterface.UiBuilder.OpenMainUi += OpenMainUi;
+        GameData.WorldCongestion.Hook();
 
         Log.Information("[Emptor] Loaded. Use /emptor.");
     }
@@ -136,6 +137,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw -= windowSystem.Draw;
         PluginInterface.UiBuilder.OpenConfigUi -= OpenMainUi;
         PluginInterface.UiBuilder.OpenMainUi -= OpenMainUi;
+        GameData.WorldCongestion.Unhook();
         windowSystem.RemoveAllWindows();
         CommandManager.RemoveHandler(CommandName);
 

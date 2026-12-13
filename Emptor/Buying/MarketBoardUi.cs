@@ -320,6 +320,18 @@ public static unsafe class MarketBoardUi
         }
     }
 
+    /// <summary>
+    /// The World Visit window and its confirm dialog. Lifestream closes them itself, but not when its task is
+    /// aborted mid-visit (a congested world's refusal), and the open window blocks the next teleport.
+    /// </summary>
+    public static void CloseWorldVisit()
+    {
+        var addon = Plugin.GameGui.GetAddonByName<AtkUnitBase>("WorldTravelSelect", 1);
+        if (addon != null && addon->IsVisible)
+            addon->Close(true);
+        DismissDialogs();
+    }
+
     public static void ClearStagedPurchase()
     {
         var proxy = InfoProxyItemSearch.Instance();

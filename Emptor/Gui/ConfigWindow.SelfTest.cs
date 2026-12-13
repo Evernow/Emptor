@@ -72,6 +72,11 @@ public sealed partial class ConfigWindow
             ImGui.SetNextItemWidth(110);
             var cap = (int)Math.Clamp(Config.SelfTestSpendCap, 0, int.MaxValue);
             if (ImGui.InputInt("Gil limit for each buying test", ref cap, 0, 0)) { Config.SelfTestSpendCap = Math.Clamp(cap, 100, 1_000_000); Config.Save(); }
+            var congested = Config.SelfTestCongestedWorld;
+            if (ImGui.InputText("Congested world to test", ref congested, 32)) { Config.SelfTestCongestedWorld = congested.Trim(); Config.Save(); }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("For \"Congested world: skip it and buy elsewhere\", which runs only when ticked in Choose tests: "
+                                 + "a world whose name is greyed out in the World Visit list right now.");
             var total = GameSelfTests.SpendSummary(Config.SelfTestAllowMoves, Config.SelfTestAllowSpend, Config.SelfTestSpendCap, Config.SelfTestLongOff);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Each buy a test makes stops before going over this, and each one gets the full amount: it is not "
