@@ -59,6 +59,7 @@ internal static class IpcDocTests
     {
         ["Emptor.SubmitOrder"] = new[] { "clientRequestId", "startedUtc", "finishedUtc", "totalGilBudget" },
         ["Emptor.GetOrder"] = new[] { "clientRequestId", "startedUtc", "finishedUtc", "totalGilBudget" },
+        ["Emptor.SubmitTravel"] = new[] { "startedUtc", "finishedUtc", "totalGilBudget" },
         ["Emptor.PlanTrip"] = new[] { "message" },
         ["Emptor.EstimateTrip"] = new[] { "state", "message", "startWorld", "endLocation", "pending", "items" },
     };
@@ -189,7 +190,7 @@ internal static class IpcDocTests
                 bad.Add($"README line {line} writes '{token}' but {string.Join(", ", fields)}");
             }
             var readmeTokens = tokens.Select(t => t.Token).ToHashSet(StringComparer.Ordinal);
-            foreach (var field in new[] { "stoppedReason", "order state", "trip state", "leg state", "route", "endLocation" })
+            foreach (var field in new[] { "stoppedReason", "failureReason", "order state", "trip state", "leg state", "route", "endLocation" })
             {
                 var undocumented = emitted[field].Where(v => !readmeTokens.Contains(v)).ToList();
                 if (undocumented.Count > 0)
@@ -350,6 +351,7 @@ internal static class IpcDocTests
         var rejection = Keys(Between(errors, "**`SubmitOrder` rejection**", "|")).ToList();
         yield return Doc("Emptor.SubmitOrder", order, rejection);
         yield return Doc("Emptor.GetOrder", order, rejection);
+        yield return Doc("Emptor.SubmitTravel", order + Between(text, "### Travel only", "## Trip API"), rejection);
         var cities = Regex.Match(Between(text, "| `Emptor.GetCities`", "\n"), "\\{([^}]*)\\}").Groups[1].Value;
         yield return Doc("Emptor.GetCities", string.Empty, cities.Split(',').Select(s => s.Trim()));
         var prices = Between(text, "## Prices", "## Status");
@@ -452,6 +454,12 @@ internal static class IpcDocTests
             Add("order state", reply.Str("state"));
             for (var i = 0; i < reply.Array("items").Count; i++)
                 Add("stoppedReason", reply.Str($"items[{i}].stoppedReason"));
+        }
+        foreach (var why in Enum.GetValues<TravelFailure>())
+        {
+            var o = env.Add(IpcHarness.FixtureOrder("emit" + why, "Failed", 6, Array.Empty<string>()));
+            o.FailureReason = why;
+            Add("failureReason", IpcJson.Parse("Emptor.GetOrder", env.Call("Emptor.GetOrder", "emit" + why)).Str("failureReason"));
         }
         var cities = IpcJson.Parse("Emptor.GetCities", env.Call("Emptor.GetCities", null));
         for (var i = 0; i < cities.Array("").Count; i++)

@@ -100,6 +100,7 @@ public sealed partial class EmptorIpc
         }
 
         var tax = Plugin.Instance.Configuration.MarketTaxPercent;
+        var now = DateTime.UtcNow;
         var reply = new
         {
             state = "ready",
@@ -110,6 +111,9 @@ public sealed partial class EmptorIpc
             {
                 world = w.World,
                 worldId = w.WorldId,
+                visitorsRefusedUntilUnixMs = WorldCongestion.RefusedUntil(w.WorldId, now) is { } until
+                    ? new DateTimeOffset(until, TimeSpan.Zero).ToUnixTimeMilliseconds()
+                    : (long?)null,
                 listings = w.Listings.Select(l => new
                 {
                     unitPrice = l.UnitPrice,

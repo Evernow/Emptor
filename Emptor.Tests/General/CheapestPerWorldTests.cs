@@ -201,6 +201,15 @@ internal static class CheapestPerWorldTests
                     ? JsonSerializer.Serialize(new { itemId = 5111, perWorld })
                     : JsonSerializer.Serialize(new { itemId = 5111, region = c % 2 == 0 ? name : name.ToLowerInvariant(), perWorld, refresh = c % 2 == 0 });
                 var where = $"{name} case {c} ({body})";
+                // Some worlds turned visitors away: within the hour (marked), or longer ago (not marked).
+                WorldCongestion.Clear();
+                var refused = new Dictionary<uint, DateTime>();
+                foreach (var w in publicWorlds.Where(_ => r.Next(3) == 0))
+                {
+                    var at = DateTime.UtcNow - TimeSpan.FromMinutes(r.Next(0, 3) == 0 ? r.Next(61, 300) : r.Next(0, 59));
+                    WorldCongestion.Refused(w.Id, at);
+                    refused[w.Id] = at;
+                }
                 var before = uenv.Server.Seen.Count;
                 var started = DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds();
                 var (reply, pending) = Poll(env, svc, body);
@@ -242,6 +251,11 @@ internal static class CheapestPerWorldTests
                     ctx.Check(fw is not null && fw.IsPublic && fw.Region == region, $"{where}: world {id} is not a public world of {name}");
                     ctx.Check(shown.Add(id), $"{where}: world {id} twice");
                     ctx.Equal(fw!.Name, w.Str("world"), $"{where}: world name");
+                    var skipped = refused.TryGetValue(id, out var at) && DateTime.UtcNow - at < WorldCongestion.Remember;
+                    ctx.Equal(skipped, w.Has("visitorsRefusedUntilUnixMs"), $"{where}: {fw.Name} visitorsRefusedUntilUnixMs present");
+                    if (skipped)
+                        ctx.Equal(new DateTimeOffset(at + WorldCongestion.Remember, TimeSpan.Zero).ToUnixTimeMilliseconds(), w.Long("visitorsRefusedUntilUnixMs"),
+                            $"{where}: {fw.Name} refused until an hour after the refusal");
                     var sent = script.Served.Values.SelectMany(v => v).Where(v => v.World == id).OrderBy(v => v.Price).ToList();
                     var ls = w.Array("listings");
                     ctx.Equal(Math.Min(perWorld, sent.Count), ls.Count, $"{where}: listings on {fw.Name}");

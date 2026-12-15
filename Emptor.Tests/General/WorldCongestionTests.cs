@@ -45,7 +45,9 @@ internal static class WorldCongestionTests
                     }
                 var picked = TestSelection.Gated(TestSelection.ForRun(registry, new List<string> { id }), true, true);
                 ctx.Check(picked.Count == 1 && picked[0].Id == id && picked[0].SkipReason is null, $"{id}: ticked alone, it doesn't run");
-                ctx.Check(!t.AllowedBy(false, true) && !t.AllowedBy(true, false), $"{id}: runs without both the move and the buy opt-ins");
+                ctx.Check(!t.AllowedBy(false, true) && !t.AllowedBy(false, false), $"{id}: runs without the move opt-in");
+                if (t.Kind == TestKind.SpendsGil)
+                    ctx.Check(!t.AllowedBy(true, false), $"{id}: spends gil without the buy opt-in");
             }
             var offline = registry.Where(x => x.Kind == TestKind.Offline).Select(x => x.Id);
             ctx.Check(!offline.Intersect(LongTests.OnRequest).Any(), "an on-request test runs with \"Run offline tests\"");

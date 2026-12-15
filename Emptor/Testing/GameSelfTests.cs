@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -403,8 +403,8 @@ public static class GameSelfTests
     {
         const string A = "IPC";
 
-        yield return T(A, "ApiVersion is 6", TestKind.Offline, async ctx =>
-            ctx.Equal(6, await Game(() => Plugin.PluginInterface.GetIpcSubscriber<int>("Emptor.ApiVersion").InvokeFunc()), "version"));
+        yield return T(A, "ApiVersion is this build's", TestKind.Offline, async ctx =>
+            ctx.Equal(EmptorApi.Current, await Game(() => Plugin.PluginInterface.GetIpcSubscriber<int>("Emptor.ApiVersion").InvokeFunc()), "version"));
 
         yield return T(A, "IsBusy answers", TestKind.Offline, async ctx =>
         {
@@ -841,6 +841,50 @@ public static class GameSelfTests
             var v = await Game(() => Plugin.PluginInterface.GetIpcSubscriber<int>("Emptor.ApiVersion").InvokeFunc());
             ctx.Check(v >= 5, $"ApiVersion {v}: LootGoblin needs 1 for orders, 4 for cities, 5 for prices.");
         });
+
+        yield return T(A, "ApiVersion 8: order hops leave from the city's World Visit aetheryte", TestKind.Offline, async ctx =>
+        {
+            var v = await Game(() => Plugin.PluginInterface.GetIpcSubscriber<int>("Emptor.ApiVersion").InvokeFunc());
+            ctx.Check(v >= 8, $"ApiVersion {v}: LootGoblin looks for 8 before it leaves world hops to Emptor's orders.");
+            ctx.Check(MarketBuyRunner.UsesGatewayDetour(new BuyRequest { World = "Balmung", V5WorldRule = true }),
+                "a SubmitOrder world hop walks to the World Visit aetheryte first");
+            foreach (var (body, why) in new[] { ("{}", "no world"), ("{\"world\":\"Atlantis\"}", "an unknown world"), ("{", "bad JSON") })
+            {
+                var e = Json(await IpcGame("Emptor.SubmitTravel", body));
+                ctx.Equal("rejected", Str(e, "state"), $"SubmitTravel with {why} is rejected");
+                LgString(ctx, e, "message", "SubmitTravel");
+                ctx.Check(Str(e, "message").Length > 0 && !e.TryGetProperty("orderId", out _), $"SubmitTravel with {why}: a message and no orderId");
+            }
+        });
+
+        yield return T(A, "SubmitTravel to another world in this data centre and back", TestKind.MovesCharacter, async ctx =>
+        {
+            await RequireLoggedIn(ctx);
+            if (!Config.SelfTestAllowMoves) ctx.Skip("The test changes worlds: allow tests that move your character.");
+            if (await Game(() => Plugin.Instance.Orders.IsBusy || Plugin.Instance.Trips.IsBusy)) ctx.Skip("Something is already running.");
+            if (!await Game(() => Lifestream.Available)) ctx.Skip("Lifestream is not loaded.");
+            var (start, other) = await Game(() =>
+            {
+                var cur = Worlds.CurrentWorld()!;
+                var o = Worlds.AllPublic().Where(w => w.DcName == cur.DcName && w.Id != cur.Id && !WorldCongestion.IsAvoided(w.Id, DateTime.UtcNow))
+                    .OrderBy(w => w.Name).FirstOrDefault();
+                return (cur, o);
+            });
+            if (other is null) ctx.Skip("No other world in this data centre that is taking visitors.");
+            foreach (var (to, leg) in new[] { (other!, "going"), (start, "returning") })
+            {
+                var submit = Json(await IpcGame("Emptor.SubmitTravel", JsonSerializer.Serialize(new { world = to.Name, clientRequestId = "selftest-travel" })));
+                ctx.Equal("queued", Str(submit, "state"), $"{leg}: SubmitTravel ({Str(submit, "message")})");
+                LgString(ctx, submit, "orderId", "SubmitTravel");
+                var reply = await AwaitOrder(ctx, Str(submit, "orderId"), TimeSpan.FromMinutes(8));
+                ctx.Detail($"GetOrder reply: {reply.GetRawText()}");
+                ctx.Equal("completed", Str(reply, "state"), $"{leg} ({Str(reply, "message")}{(reply.TryGetProperty("failureReason", out var f) ? $", {f}" : "")})");
+                ctx.Check(!reply.TryGetProperty("failureReason", out _), $"{leg}: no failureReason on a completed hop");
+                ctx.Equal(0, reply.GetProperty("items").GetArrayLength(), $"{leg}: items");
+                ctx.Spent(reply.GetProperty("totalGilSpent").GetInt64());
+                ctx.Equal(to.Id, await Game(() => Worlds.CurrentWorld()?.Id ?? 0), $"{leg}: now on {to.Name}");
+            }
+        }, 1080);
 
         yield return T(A, "ApiVersion 7 has GetCheapestPerWorld", TestKind.Offline, async ctx =>
         {

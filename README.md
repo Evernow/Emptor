@@ -190,11 +190,12 @@ Prefix `Emptor.`. All payloads are JSON strings. Job-based: submit, then poll.
 
 | Gate | Signature | Purpose |
 |---|---|---|
-| `Emptor.ApiVersion` | `Func<int>` | currently `7` |
+| `Emptor.ApiVersion` | `Func<int>` | currently `8` |
 | `Emptor.IsBusy` | `Func<bool>` | an order or a trip is running |
 | `Emptor.GetCities` | `Func<string>` | JSON array of `{key, display, route}` — valid `city` values |
 | `Emptor.GetReachableWorlds` | `Func<string>` | JSON: home/current world, region, and every DC + world the character can travel to |
 | `Emptor.SubmitOrder` | `Func<string,string>` | request JSON → order JSON (queued) |
+| `Emptor.SubmitTravel` | `Func<string,string>` | `{"world": "…"}` → order JSON: a world hop with no items (see [Travel only](#travel-only)) |
 | `Emptor.GetOrder` | `Func<string,string>` | orderId → order JSON (live) |
 | `Emptor.CancelOrder` | `Func<string,bool>` | request stop |
 | `Emptor.OrderCompleted` | `Action<string>` | fires with the orderId on a terminal state |
@@ -217,6 +218,12 @@ corrected `limit` overshoot, unique items (`UniqueHeld`), the "can't equip"
 tick, and closing a purchase dialog Emptor can't answer.
 
 **v7** adds `Emptor.GetCheapestPerWorld`; nothing else changed.
+
+**v8**: an order's `world` hop first walks (or takes the aethernet) to the nearest
+World Visit aetheryte in the city you're in, as trips do, instead of Lifestream
+teleporting to Ul'dah. Order replies add `failureReason`, `Emptor.SubmitTravel`
+changes world without buying, and `GetCheapestPerWorld` adds
+`visitorsRefusedUntilUnixMs`. Nothing else changed.
 
 ### Request
 
@@ -317,6 +324,12 @@ triggered, and `nextLowestUnitPrice` is what the next unit would have cost.
 }
 ```
 
+`failureReason` (v8) is only on a `failed` order that never reached its `world`:
+`worldCongested` (the world turned visitors away, now or in the last hour) ·
+`worldUnreachable` (not a world the character can reach, or full) ·
+`lifestreamUnavailable` · `travelFailed` (the hop didn't happen: blocked, timed
+out, refused) · `cancelled`.
+
 ### Errors & non-success responses
 
 **No IPC gate throws.** Every failure comes back inside the JSON string you
@@ -392,6 +405,27 @@ var orderId = JsonDocument.Parse(orderJson).RootElement.GetProperty("orderId").G
 // later / on Emptor.OrderCompleted:
 var result = get.InvokeFunc(orderId);
 ```
+
+### Travel only
+
+`Emptor.SubmitTravel` (v8) changes world without buying anything:
+
+```json
+{ "world": "Gilgamesh", "clientRequestId": "optional" }
+```
+
+It queues like an order and replies with order JSON (with an empty `items`), so
+poll it with `GetOrder`, stop it with `CancelOrder` and wait for
+`OrderCompleted`; `IsBusy` covers it. Emptor first walks to the nearest World
+Visit aetheryte in the city you're in, then Lifestream changes world. The
+order is `completed` once you're on the world (at once if you already are), or
+`failed` with a `failureReason`. `world` is a name or id of any world the
+character can travel to (any region the game allows, like trips). Other fields
+are ignored.
+
+**Rejections** are `{"state":"rejected","message":"…"}`: `Invalid request JSON: …` ·
+`Request had no world.` · `Unknown world '…'.` · `Not logged in.` · `World '…'
+(…) is not reachable: your character can't travel to that region.`
 
 ## Trip API
 
@@ -666,6 +700,10 @@ a second.
   ]
 }
 ```
+
+`visitorsRefusedUntilUnixMs` (v8) is only on a world that turned Emptor's visit
+away for congestion in the last hour: until then, an order to it fails at once
+with `worldCongested` and trips leave it out.
 
 `worlds` holds only worlds with listings, cheapest world first. Each world's
 `listings` are its cheapest by `unitPrice`. `gilWithTax` is what buying the whole

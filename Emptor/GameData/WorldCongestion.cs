@@ -52,6 +52,13 @@ public static class WorldCongestion
             return refusedUtc.TryGetValue(worldId, out var at) && utc - at < Remember;
     }
 
+    /// <summary>When a world that refused within <see cref="Remember"/> stops being avoided; null when it isn't avoided.</summary>
+    public static DateTime? RefusedUntil(uint worldId, DateTime utc)
+    {
+        lock (Gate)
+            return refusedUtc.TryGetValue(worldId, out var at) && utc - at < Remember ? at + Remember : null;
+    }
+
     /// <summary>Worlds that refused within <see cref="Remember"/>.</summary>
     public static List<uint> Avoided(DateTime utc)
     {

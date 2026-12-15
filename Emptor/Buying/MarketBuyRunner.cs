@@ -133,6 +133,7 @@ public sealed class MarketBuyRunner : IDisposable
     private BoardChoice? chosenBoard;
     private bool boardChosen;
     private bool gatewayDone;
+    private TravelFailure? travelFailure;
     private GatewayStep? gatewayStep;
     private bool gatewayRewalked;
     private Vector3 gatewayAskedFrom;
@@ -291,7 +292,7 @@ public sealed class MarketBuyRunner : IDisposable
     {
         if (order is not null)
             return "An order is already running.";
-        if (newOrder.Request.Items.Count == 0)
+        if (newOrder.Request.Items.Count == 0 && !newOrder.Request.TravelOnly)
             return "The order has no items.";
 
         order = newOrder;
@@ -309,6 +310,7 @@ public sealed class MarketBuyRunner : IDisposable
         boardChosen = false;
         gatewayDone = false;
         gatewayStep = null;
+        travelFailure = null;
         homeWorldId = Worlds.HomeWorld()?.Id ?? 0;
         travelAttempt = 0;
         travelDeadlineUtc = default;
@@ -400,6 +402,12 @@ public sealed class MarketBuyRunner : IDisposable
                 if (CancelledNow()) { FinishOrder(OrderState.Cancelled, "Cancelled."); return; }
                 if (itemIndex >= order!.Request.Items.Count)
                 {
+                    if (order.Request.TravelOnly && !worldTravelDone && HopsWorld(order.Request))
+                    {
+                        BeginTravelRetries();
+                        Goto(Phase.WorldTravel);
+                        return;
+                    }
                     if (order.Request.ReturnToHomeWorld && worldHopped && homeWorldId != 0 && Lifestream.Available
                         && (Worlds.CurrentWorld()?.Id ?? 0) != homeWorldId)
                     {
@@ -455,8 +463,7 @@ public sealed class MarketBuyRunner : IDisposable
 
                 // World / data-centre travel happens once, before anything
                 // board-related. skipTravel means "use the board I'm at" — no hop.
-                if (!worldTravelDone && !order!.Request.SkipTravel
-                    && !string.IsNullOrWhiteSpace(order.Request.World))
+                if (!worldTravelDone && HopsWorld(order!.Request))
                 {
                     BeginTravelRetries();
                     Goto(Phase.WorldTravel);
@@ -503,18 +510,18 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.WorldTravel:
             {
-                if (CancelledNow()) { FailOrder("Cancelled before world travel."); return; }
+                if (CancelledNow()) { FailTravel(TravelFailure.Cancelled, "Cancelled before world travel."); return; }
 
                 if (!Lifestream.Available)
                 {
-                    FailOrder("This order pins a world, but Lifestream is not installed.");
+                    FailTravel(TravelFailure.LifestreamUnavailable, "This order pins a world, but Lifestream is not installed.");
                     return;
                 }
 
                 var target = Worlds.Resolve(order!.Request.World);
                 if (target is null)
                 {
-                    FailOrder($"Unknown world \"{order.Request.World}\".");
+                    FailTravel(TravelFailure.WorldUnreachable, $"Unknown world \"{order.Request.World}\".");
                     return;
                 }
 
@@ -522,45 +529,45 @@ public sealed class MarketBuyRunner : IDisposable
                 if (cur is not null && cur.Id == target.Id)
                 {
                     worldTravelDone = true;
-                    Goto(Phase.ItemBegin);
+                    Goto(AfterTravel);
                     return;
                 }
 
                 if (Lifestream.IsBusy())
                 {
-                    if (Elapsed > WorldTravelTimeout) FailOrder("Lifestream stayed busy — could not start world travel.");
+                    if (Elapsed > WorldTravelTimeout) FailTravel(TravelFailure.TravelFailed, "Lifestream stayed busy — could not start world travel.");
                     return;
                 }
 
                 if (order!.Request.V5WorldRule && !Worlds.IsReachableV5(target))
                 {
-                    FailOrder($"{target.Name} ({target.DcName}) isn't reachable — data-centre travel only covers your home region's data centres and Materia.");
+                    FailTravel(TravelFailure.WorldUnreachable, $"{target.Name} ({target.DcName}) isn't reachable — data-centre travel only covers your home region's data centres and Materia.");
                     return;
                 }
                 if (!order.Request.V5WorldRule && !Worlds.IsReachable(target))
                 {
-                    FailOrder($"{target.Name} ({target.DcName}, {target.RegionName}) isn't reachable: your character can't travel to that region.");
+                    FailTravel(TravelFailure.WorldUnreachable, $"{target.Name} ({target.DcName}, {target.RegionName}) isn't reachable: your character can't travel to that region.");
                     return;
                 }
                 if (!Lifestream.CanVisitSameDc(target.Name) && !Lifestream.CanVisitCrossDc(target.Name))
                 {
-                    FailOrder($"Lifestream can't currently travel to {target.Name} (world full, or a new-character restriction).");
+                    FailTravel(TravelFailure.WorldUnreachable, $"Lifestream can't currently travel to {target.Name} (world full, or a new-character restriction).");
                     return;
                 }
                 if (WorldCongestion.IsAvoided(target.Id, DateTime.UtcNow))
                 {
-                    FailOrder(CongestedText(target.Name, recent: true));
+                    FailTravel(TravelFailure.WorldCongested, CongestedText(target.Name, recent: true));
                     return;
                 }
 
                 if (!TravelCanFire(out var whHard, out var whBlock))
                 {
                     if (whHard)
-                        FailOrder($"Still {whBlock} after retrying world travel for {Plugin.Instance.Configuration.TravelRetrySeconds}s.");
+                        FailTravel(TravelFailure.TravelFailed, $"Still {whBlock} after retrying world travel for {Plugin.Instance.Configuration.TravelRetrySeconds}s.");
                     return;
                 }
 
-                if (order.Request.CheapestBoard && !gatewayDone)
+                if (UsesGatewayDetour(order.Request) && !gatewayDone)
                 {
                     gatewayDone = true;
                     if (StartGatewayDetour())
@@ -569,7 +576,7 @@ public sealed class MarketBuyRunner : IDisposable
 
                 if (!Lifestream.ChangeWorld(target.Name))
                 {
-                    FailOrder($"Lifestream refused travel to {target.Name}.");
+                    FailTravel(TravelFailure.TravelFailed, $"Lifestream refused travel to {target.Name}.");
                     return;
                 }
 
@@ -589,7 +596,7 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.GatewayWalk:
             {
-                if (CancelledNow()) { walker.Stop(); FailOrder("Cancelled before world travel."); return; }
+                if (CancelledNow()) { walker.Stop(); FailTravel(TravelFailure.Cancelled, "Cancelled before world travel."); return; }
                 var step = gatewayStep!;
                 var dist = Vector3.Distance(GameState.PlayerPosition(), step.WalkTo.Position);
                 switch (walker.Update(dist))
@@ -643,7 +650,7 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.GatewayWait:
             {
-                if (CancelledNow()) { FailOrder("Cancelled before world travel."); return; }
+                if (CancelledNow()) { FailTravel(TravelFailure.Cancelled, "Cancelled before world travel."); return; }
                 var gate = Aetherytes.Spot(gatewayStep!.AethernetTo);
                 var there = gate is not null && GameState.TerritoryId == gate.TerritoryId && !GameState.IsBetweenAreas
                     && Vector3.Distance(GameState.PlayerPosition(), gate.Position) <= BoardChooser.GatewayWalkRange;
@@ -677,7 +684,7 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.WorldTravelWait:
             {
-                if (CancelledNow()) { Lifestream.Abort(); FailOrder("Cancelled during world travel."); return; }
+                if (CancelledNow()) { Lifestream.Abort(); FailTravel(TravelFailure.Cancelled, "Cancelled during world travel."); return; }
 
                 var nowWorld = Worlds.CurrentWorld()?.Id ?? 0;
                 if (nowWorld == targetWorldId && !GameState.IsBetweenAreas && !Lifestream.IsBusy())
@@ -692,7 +699,7 @@ public sealed class MarketBuyRunner : IDisposable
                             LearnedTimings.Record(TimingLearner.WorldHop, DateTime.UtcNow - hopStartUtc);
                         hopStartUtc = default;
                         Log?.Invoke($"Arrived on {Worlds.ById(targetWorldId)?.Name ?? "the target world"}.");
-                        Goto(Phase.ItemBegin);
+                        Goto(AfterTravel);
                     }
                     return;
                 }
@@ -706,7 +713,7 @@ public sealed class MarketBuyRunner : IDisposable
                     var name = Worlds.ById(targetWorldId)?.Name ?? "The target world";
                     WorldCongestion.Refused(targetWorldId, DateTime.UtcNow);
                     Diag($"World travel: {name} refused the visit (congestion). {Snap()}");
-                    FailOrder(CongestedText(name, recent: false));
+                    FailTravel(TravelFailure.WorldCongested, CongestedText(name, recent: false));
                     return;
                 }
 
@@ -717,7 +724,7 @@ public sealed class MarketBuyRunner : IDisposable
                 if (Elapsed > WorldTravelTimeout)
                 {
                     Lifestream.Abort();
-                    FailOrder("Timed out travelling to the target world.");
+                    FailTravel(TravelFailure.TravelFailed, "Timed out travelling to the target world.");
                     return;
                 }
 
@@ -735,7 +742,7 @@ public sealed class MarketBuyRunner : IDisposable
                         return;
                     }
                     // The IPC reply keeps the raw condition name (frozen contract); chat and trips get words.
-                    FailOrder($"World travel failed ({LogText.Readable(why)}).", reply: $"World travel failed ({why}).");
+                    FailTravel(TravelFailure.TravelFailed, $"World travel failed ({LogText.Readable(why)}).", reply: $"World travel failed ({why}).");
                     return;
                 }
                 return;
@@ -1798,6 +1805,27 @@ public sealed class MarketBuyRunner : IDisposable
     /// walking range of the world-change aetheryte: walk to the nearest spot and take
     /// the free aethernet there, so Lifestream doesn't pay for a teleport.
     /// </summary>
+    /// <summary>
+    /// Every world hop first walks (or rides the aethernet) to this city's World Visit aetheryte: Lifestream only
+    /// leaves from one within its reach, and otherwise teleports to its gateway setting (Ul'dah) first.
+    /// </summary>
+    public static bool UsesGatewayDetour(BuyRequest request) => HopsWorld(request);
+
+    /// <summary>The order changes world before buying: a world is named and the caller didn't place the character itself.</summary>
+    public static bool HopsWorld(BuyRequest request) => !request.SkipTravel && !string.IsNullOrWhiteSpace(request.World);
+
+    /// <summary>The reply's failureReason: only for a failed order that hops world and never arrived.</summary>
+    public static TravelFailure? FailureReasonFor(OrderState state, bool hopsWorld, bool arrived, TravelFailure? kind)
+        => state == OrderState.Failed && hopsWorld && !arrived ? kind ?? TravelFailure.TravelFailed : null;
+
+    private Phase AfterTravel => order!.Request.TravelOnly ? Phase.ItemNext : Phase.ItemBegin;
+
+    private void FailTravel(TravelFailure why, string message, string? reply = null)
+    {
+        travelFailure = why;
+        FailOrder(message, reply);
+    }
+
     private bool StartGatewayDetour()
     {
         var step = BoardChooser.GatewayDetour(GameState.PlayerPosition(), Aetherytes.InTerritory(GameState.TerritoryId));
@@ -2039,6 +2067,7 @@ public sealed class MarketBuyRunner : IDisposable
     {
         ResetStepTimers();
         order!.State = state;
+        order.FailureReason = FailureReasonFor(state, HopsWorld(order.Request), worldTravelDone, travelFailure);
         order.Message = reply ?? message;
         order.Shown = message;
         order.FinishedUtc = DateTime.UtcNow;
