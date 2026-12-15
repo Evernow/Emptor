@@ -20,7 +20,10 @@ public static class LongTests
     /// <summary>Needs a world that is congested right now: never in "Run all allowed", only ticked and run on its own.</summary>
     public const string Congestion = "Spends gil/Congested world: skip it and buy elsewhere";
 
-    public static readonly IReadOnlySet<string> OnRequest = new HashSet<string> { Congestion };
+    /// <summary>Two world hops through Emptor.SubmitTravel: only ticked and run on its own.</summary>
+    public const string Travel = "LootGoblin compatibility/SubmitTravel to another world in this data centre and back";
+
+    public static readonly IReadOnlySet<string> OnRequest = new HashSet<string> { Congestion, Travel };
 
     /// <summary>
     /// Measured in run f762b7 (2026-12-05), the tour plus an estimated 75 s for its gateway rides; shown until a

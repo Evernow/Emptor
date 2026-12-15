@@ -33,6 +33,10 @@ public sealed partial class EmptorIpc : IDisposable
     //     include the buying fixes: board walker, Limit overshoot, unique items, the "can't equip"
     //     tick, and closing a purchase dialog Emptor can't answer.
     // v7: Emptor.GetCheapestPerWorld (each world's cheapest listings across a region). No other call changed.
+    // v8: an order's world hop walks to the city's World Visit aetheryte first, as trip hops do, instead of
+    //     Lifestream teleporting to its gateway setting (Ul'dah). Order replies add "failureReason" when the
+    //     order failed before reaching its world; Emptor.SubmitTravel (a world hop with no items);
+    //     GetCheapestPerWorld adds "visitorsRefusedUntilUnixMs" to worlds that turned visitors away.
     public const int Version = EmptorApi.Current;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -51,6 +55,7 @@ public sealed partial class EmptorIpc : IDisposable
     private readonly ICallGateProvider<string> getReachableWorlds;
     private readonly ICallGateProvider<string, string> lookupPrices;
     private readonly ICallGateProvider<string, string> submitOrder;
+    private readonly ICallGateProvider<string, string> submitTravel;
     private readonly ICallGateProvider<string, string> getOrder;
     private readonly ICallGateProvider<string, bool> cancelOrder;
     private readonly ICallGateProvider<string, object?> orderCompleted;
@@ -71,6 +76,7 @@ public sealed partial class EmptorIpc : IDisposable
         getReachableWorlds = pi.GetIpcProvider<string>("Emptor.GetReachableWorlds");
         lookupPrices = pi.GetIpcProvider<string, string>("Emptor.LookupPrices");
         submitOrder = pi.GetIpcProvider<string, string>("Emptor.SubmitOrder");
+        submitTravel = pi.GetIpcProvider<string, string>("Emptor.SubmitTravel");
         getOrder = pi.GetIpcProvider<string, string>("Emptor.GetOrder");
         cancelOrder = pi.GetIpcProvider<string, bool>("Emptor.CancelOrder");
         orderCompleted = pi.GetIpcProvider<string, object?>("Emptor.OrderCompleted");
@@ -81,6 +87,7 @@ public sealed partial class EmptorIpc : IDisposable
         getReachableWorlds.RegisterFunc(GetReachableWorlds);
         lookupPrices.RegisterFunc(LookupPrices);
         submitOrder.RegisterFunc(SubmitOrder);
+        submitTravel.RegisterFunc(SubmitTravel);
         getOrder.RegisterFunc(GetOrder);
         cancelOrder.RegisterFunc(queue.Cancel);
 
@@ -97,6 +104,7 @@ public sealed partial class EmptorIpc : IDisposable
         getReachableWorlds.UnregisterFunc();
         lookupPrices.UnregisterFunc();
         submitOrder.UnregisterFunc();
+        submitTravel.UnregisterFunc();
         getOrder.UnregisterFunc();
         cancelOrder.UnregisterFunc();
         UnregisterTrips();
@@ -124,6 +132,41 @@ public sealed partial class EmptorIpc : IDisposable
             return rejection!;
         var order = queue.Submit(request, fromUi: false);
         return JsonSerializer.Serialize(ToDto(order), JsonOpts);
+    }
+
+    private string SubmitTravel(string requestJson)
+    {
+        var (request, rejection) = ReadTravel(requestJson);
+        if (request is null)
+            return rejection!;
+        var order = queue.Submit(request, fromUi: false);
+        return JsonSerializer.Serialize(ToDto(order), JsonOpts);
+    }
+
+    /// <summary>A SubmitTravel body (<c>{"world": "…", "clientRequestId"?}</c>) as a request, or the rejection reply. Game thread.</summary>
+    internal static (BuyRequest? Request, string? Rejection) ReadTravel(string requestJson)
+    {
+        TravelRequestDto? dto;
+        try
+        {
+            dto = JsonSerializer.Deserialize<TravelRequestDto>(string.IsNullOrWhiteSpace(requestJson) ? "{}" : requestJson, JsonOpts);
+        }
+        catch (Exception ex)
+        {
+            return (null, Rejected($"Invalid request JSON: {ex.Message}"));
+        }
+
+        if (string.IsNullOrWhiteSpace(dto?.World))
+            return (null, Rejected("Request had no world."));
+        var w = Worlds.Resolve(dto.World);
+        if (w is null || !w.IsPublic)
+            return (null, Rejected($"Unknown world '{dto.World}'."));
+        if (Worlds.HomeWorld() is null)
+            return (null, Rejected("Not logged in."));
+        if (!Worlds.IsReachable(w))
+            return (null, Rejected($"World '{w.Name}' ({w.DcName}, {w.RegionName}) is not reachable: your character can't travel to that region."));
+
+        return (new BuyRequest { ClientRequestId = dto.ClientRequestId, World = w.Name, TravelOnly = true }, null);
     }
 
     /// <summary>A SubmitOrder body as a request, or the rejection reply. Game thread.</summary>
@@ -315,6 +358,7 @@ public sealed partial class EmptorIpc : IDisposable
         Message = o.Message,
         City = o.Request.City,
         World = o.Request.World,
+        FailureReason = o.FailureReason is { } why ? JsonNamingPolicy.CamelCase.ConvertName(why.ToString()) : null,
         StartedUtc = o.StartedUtc,
         FinishedUtc = o.FinishedUtc,
         TotalGilSpent = o.TotalGilSpent,
@@ -360,6 +404,12 @@ public sealed partial class EmptorIpc : IDisposable
         public string? World { get; set; }
         public bool? ReturnToHomeWorld { get; set; }
         public List<RequestItemDto>? Items { get; set; }
+    }
+
+    private sealed class TravelRequestDto
+    {
+        public string? ClientRequestId { get; set; }
+        public string? World { get; set; }
     }
 
     private sealed class CityDto
@@ -420,6 +470,7 @@ public sealed partial class EmptorIpc : IDisposable
         public string Message { get; set; } = string.Empty;
         public string? City { get; set; }
         public string? World { get; set; }
+        public string? FailureReason { get; set; }
         public DateTime? StartedUtc { get; set; }
         public DateTime? FinishedUtc { get; set; }
         public long TotalGilSpent { get; set; }

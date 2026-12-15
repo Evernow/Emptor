@@ -65,7 +65,7 @@ public enum StopReason
 /// <summary>The IPC contract version this build implements.</summary>
 public static class EmptorApi
 {
-    public const int Current = 7;
+    public const int Current = 8;
 }
 
 /// <summary>One line of a buy request (from the config window or the IPC API).</summary>
@@ -121,6 +121,9 @@ public sealed class BuyRequest
     /// world-change aetheryte before a world hop. Never read from JSON.
     /// </summary>
     public bool CheapestBoard { get; set; }
+
+    /// <summary>An Emptor.SubmitTravel order: no items, it only changes world. Never read from JSON.</summary>
+    public bool TravelOnly { get; set; }
 
     /// <summary>Trips: another world hop follows this order, so a board in a world-change city saves a teleport.</summary>
     public bool MoreHopsAfter { get; set; }
@@ -197,6 +200,25 @@ public sealed class BuyItemResult
     public List<PurchaseRecord>? AvailableListings { get; set; }
 }
 
+/// <summary>Why an order failed before it reached its world (API v8).</summary>
+public enum TravelFailure
+{
+    /// <summary>The world turned visitors away for congestion, now or within the last hour.</summary>
+    WorldCongested,
+
+    /// <summary>Not a world the character can travel to, or Lifestream says it can't go there now (full, new-character rule).</summary>
+    WorldUnreachable,
+
+    /// <summary>Lifestream isn't installed.</summary>
+    LifestreamUnavailable,
+
+    /// <summary>The hop didn't happen: a teleport block, Lifestream refusing or busy, a time-out, or an internal error.</summary>
+    TravelFailed,
+
+    /// <summary>Cancelled before arrival.</summary>
+    Cancelled,
+}
+
 public enum OrderState
 {
     Queued = 0,
@@ -233,6 +255,9 @@ public sealed class BuyOrder
 
     /// <summary>Why the cheapest-board chooser picked the board it went to (null = it didn't choose).</summary>
     public string? BoardNote { get; set; }
+
+    /// <summary>Set only when the order failed before it reached its world.</summary>
+    public TravelFailure? FailureReason { get; set; }
 
     public bool IsTerminal => State is OrderState.Completed or OrderState.Cancelled
         or OrderState.Rejected or OrderState.Failed;

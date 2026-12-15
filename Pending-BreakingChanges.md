@@ -5,12 +5,12 @@ callers. They are **not** made now: existing behaviour stays as it is until the
 next planned breaking release, when every change listed here takes effect
 together.
 
-**Next breaking release: 8.0**
+**Next breaking release: 9.0**
 
-When that release ships, move its entries to a "Done in 8.0" section (or remove
+When that release ships, move its entries to a "Done in 9.0" section (or remove
 them) and name the next planned breaking release here.
 
-## Planned for 8.0
+## Planned for 9.0
 
 ### PlanTrip and EstimateTrip: `refresh` on every poll never leaves `pending`
 
