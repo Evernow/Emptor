@@ -1368,7 +1368,10 @@ public static class GameSelfTests
 
             // Item 1: a sample item sized to two stacks on one world, for the purchase loop.
             var regions = await Game(() => TripPlanningService.RegionsFor(req));
-            var listed = (await Listings(ctx, ids, regions)).Where(l => !l.Hq).ToList();
+            // Only what the trip may plan on: it drops older listings and excluded worlds.
+            var rules = await Game(() => TripPlanningService.OptionsFor(req));
+            var listed = (await Listings(ctx, ids, regions)).Where(l => !l.Hq && !rules.ExcludedWorldIds.Contains(l.WorldId)
+                && (rules.MaxListingAgeHours <= 0 || AgeHours(l) < rules.MaxListingAgeHours - 1)).ToList();
             static long Cost(MarketListing l) => l.UnitPrice * l.Quantity;
             var stacks = listed.GroupBy(l => (l.ItemId, l.WorldId))
                 .Select(g => g.OrderBy(AgeBucket).ThenBy(Cost).Take(2).ToList())
@@ -1407,6 +1410,8 @@ public static class GameSelfTests
             if (trip.Plan is { } plan)
                 ctx.Note($"Plan: {plan.Legs.Count} stop(s), about {plan.TotalGil:N0} gil: " + string.Join("; ", plan.Legs.Select(l =>
                     $"{l.World.Name}: " + string.Join(", ", l.Items.Select(i => $"{i.Quantity}x item {i.ItemId} in {i.Purchases.Count} stack(s)")))));
+            foreach (var u in trip.Plan?.Unplannable ?? new())
+                ctx.Note($"Not planned: {u.MissingQuantity}x {u.Name}: {u.Reason}");
             ctx.Note($"Trip result: {trip.State}, {trip.Message}");
             ctx.Spent(trip.TotalGilSpent);
             ctx.Equal(TripState.Completed, trip.State, $"trip state ({trip.Message})");
@@ -2279,9 +2284,11 @@ public static class GameSelfTests
     /// <summary>0 = reviewed in the last 6 h, 1 = in the last 24 h, 2 = older: fresh listings are still there.</summary>
     private static int AgeBucket(MarketListing l)
     {
-        var hours = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - l.LastReviewUnixMs) / 3_600_000.0;
+        var hours = AgeHours(l);
         return hours < 6 ? 0 : hours < 24 ? 1 : 2;
     }
+
+    private static double AgeHours(MarketListing l) => (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - l.LastReviewUnixMs) / 3_600_000.0;
 
     /// <summary>
     /// After a PriceExceeded with nothing bought: the board's own cheapest listing of the item (what the
