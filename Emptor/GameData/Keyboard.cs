@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Dalamud.Bindings.ImGui;
 
 namespace Emptor.GameData;
 
@@ -33,16 +34,7 @@ public static class Keyboard
 
     public static bool Available => GameWindow != 0;
 
-    public static void TypeChar(char c)
-    {
-        var hwnd = GameWindow;
-        if (hwnd == 0)
-            return;
-        var vk = (nint)(VkKeyScanW(c) & 0xFF);
-        SendMessageW(hwnd, WM_KEYDOWN, vk, 0);
-        SendMessageW(hwnd, WM_CHAR, c, 0);
-        SendMessageW(hwnd, WM_KEYUP, vk, 0);
-    }
+    public static void TypeChar(char c) => Press(VkKeyScanW(c) & 0xFF, c);
 
     public static void TypeString(string s)
     {
@@ -52,25 +44,34 @@ public static class Keyboard
 
     public static void Backspace(int count)
     {
-        var hwnd = GameWindow;
-        if (hwnd == 0)
-            return;
         for (var i = 0; i < count; i++)
-        {
-            SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
-            SendMessageW(hwnd, WM_CHAR, VK_BACK, 0);
-            SendMessageW(hwnd, WM_KEYUP, VK_BACK, 0);
-        }
+            Press(VK_BACK, VK_BACK);
     }
 
     /// <summary>Real Enter keystroke — submits a text field.</summary>
-    public static void Enter()
+    public static void Enter() => Press(VK_RETURN, VK_RETURN);
+
+    private static void Press(int vk, int character)
     {
         var hwnd = GameWindow;
         if (hwnd == 0)
             return;
-        SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
-        SendMessageW(hwnd, WM_CHAR, VK_RETURN, 0);
-        SendMessageW(hwnd, WM_KEYUP, VK_RETURN, 0);
+        LetGameTakeKeys();
+        SendMessageW(hwnd, WM_KEYDOWN, vk, 0);
+        SendMessageW(hwnd, WM_CHAR, character, 0);
+        SendMessageW(hwnd, WM_KEYUP, vk, 0);
+    }
+
+    /// <summary>
+    /// While a Dalamud text box is being edited (the /xlplugins search, any plugin's),
+    /// Dalamud takes every key message sent to the game window and types it there. It
+    /// decides by this flag, so clear it before sending. It is left cleared because the
+    /// game may handle the key later in the same frame; ImGui sets it again when it
+    /// draws the frame, so the player's text box stays focused and keeps their typing.
+    /// </summary>
+    private static void LetGameTakeKeys()
+    {
+        if (!ImGui.GetCurrentContext().IsNull)
+            ImGui.GetIO().WantTextInput = false;
     }
 }

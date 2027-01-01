@@ -107,6 +107,48 @@ internal static class ArchitectureRules
             ctx.Check(sites > 0, "found no travel dispatch: the rule's method list is stale");
             ctx.Check(problems.Count == 0, "travel sent without waiting until the character is free:\n  " + string.Join("\n  ", problems));
         }, "Every call that starts a teleport or world travel is reached only through a check of GameState.GetTeleportBlock (directly or via a helper).");
+
+        yield return GeneralTests.T("Architecture", "Every keystroke sent to the game first takes the keys back from Dalamud's text boxes", ctx =>
+        {
+            var methods = IlMethod.AllMethods(typeof(Plugin).Assembly).Select(m => new IlMethod(m)).ToList();
+            var releases = methods.Where(ClearsWantTextInput).Select(m => m.Method).ToHashSet();
+            var problems = new List<string>();
+            var sites = 0;
+            foreach (var il in methods)
+            {
+                var sends = il.Instructions.Where(i => il.Callee(i) is { } c && SendsKeys(c)).ToList();
+                if (sends.Count == 0)
+                    continue;
+                var released = MustPass(il, i => il.Callee(i) is { } c && releases.Contains(c));
+                foreach (var s in sends)
+                {
+                    sites++;
+                    if (!released[il.IndexAt[s.Offset]])
+                        problems.Add($"{IlMethod.Owner(il.Method)} calls {il.Callee(s)!.Name} at IL_{s.Offset:X4}");
+                }
+            }
+            ctx.Note($"{sites} key-sending sites, {releases.Count} release method(s)");
+            ctx.Check(sites > 0, "found no key-sending call: the rule's import list is stale");
+            ctx.Check(problems.Count == 0, "keys sent while a focused Dalamud text box could take them:\n  " + string.Join("\n  ", problems));
+        }, "Every call to a Windows import that sends keys is reached only after a call that clears ImGui's WantTextInput, which Dalamud uses to claim key messages.");
+    }
+
+    private static readonly string[] KeyImports = { "SendMessage", "PostMessage", "SendNotifyMessage", "SendInput", "keybd_event" };
+
+    private static bool SendsKeys(MethodBase m)
+        => m.GetCustomAttribute<DllImportAttribute>() is { } import
+           && KeyImports.Any(k => (import.EntryPoint ?? m.Name).StartsWith(k, StringComparison.Ordinal) || m.Name.StartsWith(k, StringComparison.Ordinal));
+
+    /// <summary>Whether the method stores false through ImGuiIO.WantTextInput (a ref-returning property).</summary>
+    private static bool ClearsWantTextInput(IlMethod il)
+    {
+        for (var i = 0; i + 2 < il.Instructions.Count; i++)
+        {
+            if (il.Callee(il.Instructions[i])?.Name == "get_WantTextInput"
+                && il.Instructions[i + 1].Op == OpCodes.Ldc_I4_0 && il.Instructions[i + 2].Op == OpCodes.Stind_I1)
+                return true;
+        }
+        return false;
     }
 
     /// <summary>The gate itself and every Emptor method that consults it (a "can I travel now?" helper).</summary>
