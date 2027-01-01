@@ -4,7 +4,7 @@ using System.Numerics;
 
 namespace Emptor.GameData;
 
-/// <summary>Game-free geometry for following a vnavmesh path. Used by the board walker and the self-tests.</summary>
+/// <summary>Game-free geometry for following a path. Used by the board walker and the self-tests.</summary>
 public static class WalkMath
 {
     /// <summary>Length of a polyline.</summary>
@@ -41,6 +41,50 @@ public static class WalkMath
         var n = (int)MathF.Ceiling(d / step);
         for (var i = 1; i < n; i++)
             yield return Vector3.Lerp(a, b, i / (float)n);
+    }
+}
+
+/// <summary>
+/// Path still to walk when the follower doesn't say which waypoint it's at (MappingTheRealm): how far along the path
+/// the player has got. Looks only a little way ahead of the furthest point reached, so a path that winds back past
+/// itself isn't cut short.
+/// </summary>
+public sealed class PathTracker
+{
+    private const float LookAhead = 3f;
+
+    private readonly IReadOnlyList<Vector3> path;
+    private readonly float length;
+    private float done;
+
+    /// <param name="fullPath">The path from where the player stands.</param>
+    public PathTracker(IReadOnlyList<Vector3> fullPath)
+    {
+        path = fullPath;
+        length = WalkMath.Length(fullPath);
+    }
+
+    public float Remaining(Vector3 pos)
+    {
+        var start = 0f;
+        var (best, at) = (float.MaxValue, done);
+        for (var i = 1; i < path.Count && start <= done + LookAhead; i++)
+        {
+            var (a, b) = (path[i - 1], path[i]);
+            var len = Vector3.Distance(a, b);
+            if (len > 0 && start + len >= done)
+            {
+                var to = Math.Min(len, done + LookAhead - start);
+                var from = Math.Min(Math.Max(0, done - start), to);
+                var t = Math.Clamp(Vector3.Dot(pos - a, b - a) / len, from, to);
+                var d = Vector3.DistanceSquared(pos, Vector3.Lerp(a, b, t / len));
+                if (d < best)
+                    (best, at) = (d, start + t);
+            }
+            start += len;
+        }
+        done = Math.Max(done, at);
+        return Math.Max(0, length - done);
     }
 }
 

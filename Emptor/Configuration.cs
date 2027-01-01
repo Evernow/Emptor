@@ -62,7 +62,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Multiplier on every emulated delay. 1.0 = nominal, &lt;1 impatient, &gt;1 leisurely.</summary>
     public float EmulationSpeed { get; set; } = 1.0f;
 
-    /// <summary>Walk to the nearest Market Board with vnavmesh if it is not in interact range.</summary>
+    /// <summary>Walk to the nearest Market Board with MappingTheRealm or vnavmesh if it is not in interact range.</summary>
     public bool UseNavigation { get; set; } = true;
 
     /// <summary>

@@ -234,7 +234,7 @@ public sealed partial class ConfigWindow : Window, IDisposable
         if (ImGui.InputInt("Gil budget (0 = none)", ref budget, 0, 0)) { Config.TotalGilBudget = Math.Max(0, budget); Config.Save(); }
 
         var useNav = Config.UseNavigation;
-        if (ImGui.Checkbox("Walk to a nearby board (vnavmesh)", ref useNav)) { Config.UseNavigation = useNav; Config.Save(); }
+        if (ImGui.Checkbox("Walk to a nearby board (MappingTheRealm or vnavmesh)", ref useNav)) { Config.UseNavigation = useNav; Config.Save(); }
         ImGui.SameLine();
         var useLi = Config.UseLifestreamTravel;
         if (ImGui.Checkbox("Travel to a board (Lifestream \"/li mb\")", ref useLi)) { Config.UseLifestreamTravel = useLi; Config.Save(); }

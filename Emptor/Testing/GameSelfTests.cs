@@ -343,11 +343,12 @@ public static class GameSelfTests
         }, 60, "Every item with a stack in the four bags: Allagan Tools' count in Inventory1-4 equals Emptor's own. Proves the purchase "
                + "check's IPC wiring without buying anything; skipped when Allagan Tools isn't there.");
 
-        yield return T(A, "Helper plugins (Lifestream, vnavmesh)", TestKind.Offline, async ctx =>
+        yield return T(A, "Helper plugins (Lifestream, MappingTheRealm or vnavmesh)", TestKind.Offline, async ctx =>
         {
             var (li, nav) = await Game(() => (Lifestream.Available, Navigation.Available));
             if (!li) ctx.Warn("Lifestream is not loaded: travel to boards and other worlds won't work.");
-            if (!nav) ctx.Warn("vnavmesh is not loaded: Emptor can't walk to a nearby board.");
+            if (!nav) ctx.Warn("Neither MappingTheRealm nor vnavmesh is loaded: Emptor can't walk to a nearby board.");
+            else ctx.Note($"Walking with {await Game(() => Navigation.Name)}.");
         });
 
         yield return T(A, "Market board locator", TestKind.Offline, async ctx =>
@@ -1259,7 +1260,7 @@ public static class GameSelfTests
 
         yield return T(A, "Gateway walks here: each ends where Lifestream can take over", TestKind.Offline, GatewayWalksHere, 120,
             "In Gridania, Limsa Lominsa or Ul'dah, without moving: every aetheryte and shard of this zone is found as a loaded "
-            + "object, no two as the same one, and vnavmesh's path to where a world hop's gateway walk heads ends inside "
+            + "object, no two as the same one, and the navigation plugin's path to where a world hop's gateway walk heads ends inside "
             + "Lifestream's range of the real shard (11 y flat and 3D), or within the walk's reach of the real aetheryte. "
             + "Run it once in each zone of the three cities.");
 
@@ -1630,9 +1631,9 @@ public static class GameSelfTests
     private static async Task<string?> GatewayWalkChecks(Action<bool, string> check, Action<string> note)
     {
         if (!Config.UseNavigation)
-            return "Walking with vnavmesh is turned off in the settings.";
+            return "Walking is turned off in the settings.";
         if (!await Game(() => Navigation.Available && Navigation.IsReady()))
-            return "vnavmesh isn't loaded or its map of this zone isn't ready.";
+            return $"{Navigation.Name} isn't loaded or its map of this zone isn't ready.";
         var (me, spots) = await Game(() => (GameState.PlayerPosition(),
             Aetherytes.InTerritory(GameState.TerritoryId).Where(s => BoardChooser.Gateways.Contains(s.MasterId)).ToList()));
         if (spots.Count == 0)
@@ -1688,7 +1689,7 @@ public static class GameSelfTests
         }
         if (!Config.UseNavigation || !await Game(() => Navigation.Available && Navigation.IsReady()))
         {
-            ctx.Note("  gateway: skipped, walking with vnavmesh is off or its map isn't ready");
+            ctx.Note("  gateway: skipped, walking is off or its map isn't ready");
             return;
         }
         var sw = Stopwatch.StartNew();
@@ -1757,13 +1758,29 @@ public static class GameSelfTests
     {
         var spot = await Game(() => BoardWalker.GatewaySpot(step));
         if (spot is not { } s)
-            return (null, "vnavmesh has no standing spot within the walk's reach");
-        var path = await Game(() => Navigation.Pathfind(from, s));
-        if (path is null || await Task.WhenAny(path, Task.Delay(TimeSpan.FromSeconds(15))) != path || !path.IsCompletedSuccessfully
-            || path.Result is not { Count: > 0 } p)
-            return (null, "vnavmesh found no path");
+            return (null, $"{Navigation.Name} has no standing spot within the walk's reach");
+        var (found, slow) = await Route(s);
+        if (found is null && !slow && Navigation.UsesMappingTheRealm)
+            foreach (var other in await Game(() => BoardWalker.OtherSpots(from, step.WalkTo.Position, BoardChooser.GatewayReach(step), s)))
+            {
+                (found, slow) = await Route(s = other);
+                if (found is not null || slow)
+                    break;
+            }
+        if (found is not { } p)
+            return (null, slow ? $"{Navigation.Name} didn't find a path within {BoardWalker.PathfindTimeout.TotalSeconds:0} s" : $"{Navigation.Name} found no path");
         var problem = await Game(() => BoardWalker.RouteProblem(p, from, s, step.WalkTo.Position, BoardChooser.GatewayReach(step), step.WalkTo.Name));
         return problem is null ? (p[^1], "") : (null, problem);
+
+        async Task<(List<System.Numerics.Vector3>? Path, bool Slow)> Route(System.Numerics.Vector3 to)
+        {
+            var path = await Game(() => Navigation.Pathfind(from, to));
+            if (path is null)
+                return (null, false);
+            if (await Task.WhenAny(path, Task.Delay(BoardWalker.PathfindTimeout)) != path)
+                return (null, true);
+            return (path.IsCompletedSuccessfully && path.Result.Count > 0 ? path.Result : null, path.IsCanceled);
+        }
     }
 
     private static string ShardGap(System.Numerics.Vector3 at, System.Numerics.Vector3 shard)

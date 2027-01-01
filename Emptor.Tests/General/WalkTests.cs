@@ -80,6 +80,44 @@ internal static class WalkTests
             }
         }, "300 seeded walks that stop part-way (standing still): stuck is reported once the progress window has passed since the last real progress, not before and not much after.");
 
+        yield return GeneralTests.T("Walk", "Progress along a path can be followed from the position alone", ctx =>
+        {
+            var rng = new Random(2121);
+            for (var c = 0; c < 400; c++)
+            {
+                var path = RandomPath(rng, c % 3 == 0);
+                var speed = 1f + (float)rng.NextDouble() * 7f;
+                var tracker = new PathTracker(path);
+                var w = new WalkProgress();
+                var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                var length = WalkMath.Length(path);
+                w.Reset(length, now);
+                var stopAt = c % 2 == 0 ? float.MaxValue : (float)rng.NextDouble() * length * 0.9f / speed;
+                var (t, last, pos) = (0f, length, path[0]);
+                foreach (var (p, _) in Follow(path, speed, rng))
+                {
+                    if (t >= stopAt)
+                        break;
+                    t += Dt;
+                    pos = p;
+                    var left = tracker.Remaining(pos);
+                    ctx.Check(left <= last + 0.01f, $"case {c}: {left:0.0}y left at {t:0.0}s, more than the {last:0.0}y before");
+                    ctx.Check(!w.Update(left, now.AddSeconds(t)), $"case {c}: judged stuck at {t:0.0}s walking {speed:0.0} y/s, {left:0.0}y of {length:0}y left; path {Show(path)}");
+                    last = left;
+                }
+                if (stopAt == float.MaxValue)
+                {
+                    ctx.Check(last <= BoardWalker.AtSpotSlack, $"case {c}: at the end of a {length:0}y path, {last:0.0}y still counted as left");
+                    continue;
+                }
+                var stuck = false;
+                for (var end = t + (float)w.Window.TotalSeconds + 2; t < end && !stuck; t += Dt)
+                    stuck = w.Update(tracker.Remaining(pos), now.AddSeconds(t));
+                ctx.Check(stuck, $"case {c}: stopped with {last:0.0}y left, never judged stuck");
+            }
+        }, "400 seeded paths, winding ones too, followed without knowing the follower's waypoint (MappingTheRealm doesn't say): the path left "
+           + "never grows, reaches zero at the end, a steady walk is never judged stuck and one that stops always is.");
+
         yield return GeneralTests.T("Walk", "A walk that ends where the spot was chosen has arrived", ctx =>
         {
             var rng = new Random(2122);

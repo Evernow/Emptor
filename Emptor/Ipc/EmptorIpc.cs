@@ -19,7 +19,7 @@ public sealed partial class EmptorIpc : IDisposable
 {
     // v2: request accepts "skipTravel".
     // v3: with skipTravel omitted/false Emptor now travels to a board itself
-    //     (vnavmesh walk, or Lifestream "/li mb" when no board is in the zone).
+    //     (walk with MappingTheRealm or vnavmesh, or Lifestream "/li mb" when no board is in the zone).
     // v4: request accepts "city" (pin travel to one city's board); Emptor.GetCities.
     // v5: request accepts "world" + "returnToHomeWorld"; Emptor.GetReachableWorlds
     //     and Emptor.LookupPrices (Universalis, no board needed).

@@ -71,6 +71,9 @@ public sealed class MarketBuyRunner : IDisposable
     private static readonly TimeSpan LifestreamSettle = TimeSpan.FromSeconds(2.5);
     // The zone navmesh takes a few seconds to build right after a teleport.
     private static readonly TimeSpan NavmeshBuildTimeout = TimeSpan.FromSeconds(30);
+    // MappingTheRealm's first build of a zone can take minutes.
+    private static readonly TimeSpan LongBuildTimeout = TimeSpan.FromMinutes(5);
+    private DateTime mapBuildSeenUtc;
     internal static readonly TimeSpan GatewayTimeout = TimeSpan.FromSeconds(45);
 
     private readonly PurchaseConfirmationWatcher watcher = new();
@@ -239,7 +242,7 @@ public sealed class MarketBuyRunner : IDisposable
         Phase.TravelToBoard => travelDestLabel is null ? "Heading to a Market Board…" : $"Heading to {travelDestLabel}…",
         Phase.TravelWait => travelDestLabel is null ? "Travelling to a Market Board…" : $"Travelling to {travelDestLabel}…",
         Phase.ApproachAnchor => "Walking to the Market Board area…",
-        Phase.NavmeshWait => "Waiting for vnavmesh to build the zone…",
+        Phase.NavmeshWait => $"Waiting for {Navigation.Name} to build the zone…",
         Phase.NavigateBoard => "Walking to the Market Board…",
         Phase.InteractBoard => "Opening the Market Board…",
         Phase.BoardOpenWait => "Waiting for the Market Board window…",
@@ -894,11 +897,11 @@ public sealed class MarketBuyRunner : IDisposable
                     {
                         // Right after a teleport the zone navmesh is still
                         // building — wait for it rather than giving up.
-                        Diag($"LocateBoard: board {dist:0}y away, vnavmesh not ready -> NavmeshWait");
+                        Diag($"LocateBoard: board {dist:0}y away, {Navigation.Name} not ready -> NavmeshWait");
                         Goto(Phase.NavmeshWait);
                         return;
                     }
-                    Diag($"LocateBoard: board {dist:0}y away, vnavmesh ready -> walk (NavigateBoard)");
+                    Diag($"LocateBoard: board {dist:0}y away, {Navigation.Name} ready -> walk (NavigateBoard)");
                     boardApproachStartPos = GameState.PlayerPosition();
                     walker.Diag = Diag;
                     walker.Log = m => Log?.Invoke(m);
@@ -915,7 +918,7 @@ public sealed class MarketBuyRunner : IDisposable
 
             case Phase.NavmeshWait:
             {
-                if (CancelledNow()) { StopItem(StopReason.Cancelled, "Cancelled while waiting for vnavmesh."); return; }
+                if (CancelledNow()) { StopItem(StopReason.Cancelled, $"Cancelled while waiting for {Navigation.Name}."); return; }
 
                 // Lifestream may still be finishing its walk in the background —
                 // if it gets us there, don't also start our own navigation.
@@ -939,15 +942,17 @@ public sealed class MarketBuyRunner : IDisposable
                 }
                 if (Navigation.IsReady())
                 {
-                    Diag($"NavmeshWait: vnavmesh ready after {(long)Elapsed.TotalSeconds}s -> LocateBoard");
+                    Diag($"NavmeshWait: {Navigation.Name} ready after {(long)Elapsed.TotalSeconds}s -> LocateBoard");
                     Goto(Phase.LocateBoard);
                     return;
                 }
-                Heartbeat($"vnavmesh not ready yet. {Snap()}");
-                if (Elapsed > NavmeshBuildTimeout)
+                Heartbeat($"{Navigation.Name} not ready yet. {Snap()}");
+                if (Navigation.Building)
+                    mapBuildSeenUtc = DateTime.UtcNow;
+                if (MapWaitOver(Elapsed, DateTime.UtcNow - mapBuildSeenUtc))
                 {
-                    Diag($"NavmeshWait: vnavmesh never ready after {NavmeshBuildTimeout.TotalSeconds:0}s. {Snap()}");
-                    StopItem(StopReason.OpenFailed, "vnavmesh never became ready — walk to the Market Board.");
+                    Diag($"NavmeshWait: {Navigation.Name} never ready after {Elapsed.TotalSeconds:0}s. {Snap()}");
+                    StopItem(StopReason.OpenFailed, $"{Navigation.Name} never became ready — walk to the Market Board.");
                 }
                 return;
             }
@@ -1047,7 +1052,7 @@ public sealed class MarketBuyRunner : IDisposable
                 // teleports, then aethernet-hops, then walks — grabbing the board
                 // object between those sub-tasks strands us 100+ y away with no
                 // navmesh path). "/li tp" routes never set IsBusy, so they clear
-                // this after ~2.5 s and LocateBoard does the vnav walk.
+                // this after ~2.5 s and LocateBoard does the walk.
                 if (DateTime.UtcNow - lifestreamLastBusyUtc > LifestreamSettle
                     && MarketBoardLocator.FindNearest(MarketBoardLocator.NavigateSearchRadius) is { } arrivedBoard)
                 {
@@ -1094,8 +1099,13 @@ public sealed class MarketBuyRunner : IDisposable
                     if (city?.Anchor is { } anchor
                         && GameState.TerritoryId == city.AnchorTerritory
                         && Plugin.Instance.Configuration.UseNavigation
-                        && Navigation.Available && Navigation.IsReady())
+                        && Navigation.Available && (Navigation.IsReady() || Navigation.Building))
                     {
+                        if (!Navigation.IsReady())
+                        {
+                            Heartbeat($"arrived, waiting for {Navigation.Name} to build the zone");
+                            return; // LifestreamTravelTimeout still applies
+                        }
                         anchorTarget = anchor;
                         Navigation.MoveCloseTo(anchor, 6f);
                         Diag($"TravelWait: arrived, no board loaded — walking to the known {city.Display} anchor. {Snap()}");
@@ -1106,7 +1116,7 @@ public sealed class MarketBuyRunner : IDisposable
                     Diag($"TravelWait: arrived, no board loaded, no usable anchor. {Snap()}");
                     StopItem(StopReason.TravelFailed,
                         $"Reached {travelDestLabel ?? "the destination"} but no Market Board is in reach — "
-                        + "the landing spot is too far from the board (needs a board anchor), or vnavmesh isn't ready.");
+                        + $"the landing spot is too far from the board (needs a board anchor), or {Navigation.Name} isn't ready.");
                     return;
                 }
                 travelArrivedUtc = default;
@@ -1826,6 +1836,10 @@ public sealed class MarketBuyRunner : IDisposable
         FailOrder(message, reply);
     }
 
+    /// <summary>Give up on a zone's map: it isn't coming (nothing being built for a while), or the build takes too long.</summary>
+    public static bool MapWaitOver(TimeSpan waited, TimeSpan sinceBuilding)
+        => waited > LongBuildTimeout || (waited > NavmeshBuildTimeout && sinceBuilding > NavmeshBuildTimeout);
+
     private bool StartGatewayDetour()
     {
         var step = BoardChooser.GatewayDetour(GameState.PlayerPosition(), Aetherytes.InTerritory(GameState.TerritoryId));
@@ -1836,7 +1850,7 @@ public sealed class MarketBuyRunner : IDisposable
             Diag($"Gateway: {step.WalkTo.Name} is the way to a world-change aetheryte, but navigation is unavailable; Lifestream will teleport.");
             return false;
         }
-        // With no height vnavmesh picks a standing spot on the wrong level, out of Lifestream's range.
+        // With no height the map search picks a standing spot on the wrong level, out of Lifestream's range.
         var target = Aetherytes.GatewayWalkTarget(step.WalkTo, out var live);
         if (live is not null && Vector3.Distance(target, step.WalkTo.Position) > 1f)
             Diag($"Gateway: {step.WalkTo.Name} is at ({target.X:0},{target.Y:0},{target.Z:0}), {Vector3.Distance(target, step.WalkTo.Position):0}y from its map position");

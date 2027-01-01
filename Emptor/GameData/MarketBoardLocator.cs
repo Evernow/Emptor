@@ -17,7 +17,7 @@ public static class MarketBoardLocator
     /// <summary>
     /// How far away a board object may be and still be walked to. Cities stream
     /// most event objects in at once, so a landing spot on the far side of the
-    /// zone from the board is still fine — vnavmesh does the walk.
+    /// zone from the board is still fine — the navigation plugin does the walk.
     /// </summary>
     public const float NavigateSearchRadius = 200f;
 

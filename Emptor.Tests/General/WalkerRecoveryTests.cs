@@ -129,18 +129,29 @@ internal static class WalkerRecoveryTests
         return null;
     }
 
-    private static PropertyInfo Prop(string name) => typeof(Plugin).GetProperty(name, Any)!;
+    internal static PropertyInfo Prop(string name) => typeof(Plugin).GetProperty(name, Any)!;
 
     /// <summary>Fake Dalamud services: the player stands at <paramref name="at"/>; every IPC gate goes to <paramref name="gates"/>.</summary>
-    private static void Install(Vector3 at, Func<string, object?[], object?> gates)
+    internal static void Install(Vector3 at, Func<string, object?[], object?> gates, Action<string, Type[]>? asked = null)
     {
         Prop("Log").SetValue(null, IpcFakeService.Create(typeof(IPluginLog), (_, _) => null));
         var player = IpcFakeService.Create(typeof(IPlayerCharacter), (m, _) => m.Name == "get_Position" ? at : null);
         Prop("ObjectTable").SetValue(null, IpcFakeService.Create(typeof(IObjectTable), (m, _) => m.Name == "get_LocalPlayer" ? player : null));
+        var vnavmesh = (IExposedPlugin)IpcFakeService.Create(typeof(IExposedPlugin), (m, _) => m.Name switch
+        {
+            "get_InternalName" => "vnavmesh",
+            "get_IsLoaded" => true,
+            _ => null,
+        });
         Prop("PluginInterface").SetValue(null, IpcFakeService.Create(typeof(IDalamudPluginInterface), (m, a) =>
-            m.Name.StartsWith("GetIpcSubscriber", StringComparison.Ordinal)
-                ? IpcFakeService.Create(m.ReturnType, (gm, ga) => gates((string)a[0]!, ga))
-                : null));
+        {
+            if (m.Name == "get_InstalledPlugins")
+                return new[] { vnavmesh };
+            if (!m.Name.StartsWith("GetIpcSubscriber", StringComparison.Ordinal))
+                return null;
+            asked?.Invoke((string)a[0]!, m.GetGenericArguments());
+            return IpcFakeService.Create(m.ReturnType, (_, ga) => gates((string)a[0]!, ga));
+        }));
     }
 
     /// <summary>
